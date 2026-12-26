@@ -24,9 +24,15 @@ _LAUNCH_ARGS = [
 class BrowserManager:
     """整个进程共用一个无头 Chromium 实例，任务间通过独立 context 隔离。"""
 
-    def __init__(self, headless: bool = True, user_agent: str | None = None) -> None:
+    def __init__(
+        self,
+        headless: bool = True,
+        user_agent: str | None = None,
+        executable_path: str | None = None,
+    ) -> None:
         self.headless = headless
         self.user_agent = user_agent
+        self.executable_path = executable_path
         self._playwright: Any = None
         self._browser: Any = None
         self._lock = asyncio.Lock()
@@ -41,9 +47,10 @@ class BrowserManager:
 
             if self._playwright is None:
                 self._playwright = await async_playwright().start()
-            self._browser = await self._playwright.chromium.launch(
-                headless=self.headless, args=_LAUNCH_ARGS
-            )
+            launch_kwargs: dict[str, Any] = {"headless": self.headless, "args": _LAUNCH_ARGS}
+            if self.executable_path:
+                launch_kwargs["executable_path"] = self.executable_path
+            self._browser = await self._playwright.chromium.launch(**launch_kwargs)
             logger.info("Chromium 已启动（headless=%s）", self.headless)
             return self._browser
 

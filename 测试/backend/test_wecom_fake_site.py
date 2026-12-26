@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
 import time
 from contextlib import asynccontextmanager
 
@@ -40,7 +41,11 @@ class Env:
         self.settings = settings
         self.db = Database(settings.db_path)
         self.session = SessionStore(settings.session_path)
-        self.browser = BrowserManager(headless=True, user_agent=settings.user_agent)
+        self.browser = BrowserManager(
+            headless=True,
+            user_agent=settings.user_agent,
+            executable_path=os.environ.get("WECHATIP_BROWSER_EXECUTABLE") or None,
+        )
         self.automation = WeComAutomation(self.browser, settings, self.session, self.db)
         self.login_success_calls = 0
         self.login = LoginManager(

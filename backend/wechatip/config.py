@@ -80,6 +80,7 @@ class Settings:
     login_qr_ttl: int = 115
     static_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "web" / "dist")
     scheduler_enabled: bool = True
+    browser_executable: str | None = None
 
     @property
     def db_path(self) -> Path:
@@ -132,4 +133,5 @@ class Settings:
             login_qr_ttl=login_qr_ttl,
             static_dir=static_dir,
             scheduler_enabled=_parse_bool(env, "WECHATIP_SCHEDULER_ENABLED", True),
+            browser_executable=(env.get("WECHATIP_BROWSER_EXECUTABLE") or None),
         )

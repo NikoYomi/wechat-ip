@@ -48,7 +48,11 @@ def create_app(
         if session.exists() and db.get_kv("session_status") in (None, "none"):
             db.set_kv("session_status", "unknown")
 
-        browser = BrowserManager(headless=settings.headless, user_agent=settings.user_agent)
+        browser = BrowserManager(
+            headless=settings.headless,
+            user_agent=settings.user_agent,
+            executable_path=settings.browser_executable,
+        )
         actual_automation = automation or WeComAutomation(browser, settings, session, db)
 
         async def on_login_success() -> None:

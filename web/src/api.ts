@@ -1,0 +1,95 @@
+import type {
+  AppRecord,
+  EventRecord,
+  IpCheckResult,
+  LoginInfo,
+  SettingsInfo,
+  StatusResponse,
+  UpdateAllResult,
+} from "./types";
+
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+export function errorMessage(err: unknown): string {
+  if (err instanceof ApiError) return err.message;
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
+interface RequestOptions {
+  method?: string;
+  body?: unknown;
+  signal?: AbortSignal;
+}
+
+async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const { method = "GET", body, signal } = options;
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  let res: Response;
+  try {
+    res = await fetch(`/api${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
+    });
+  } catch {
+    throw new ApiError("无法连接到服务，请检查 WeChatIP 服务是否正在运行", 0);
+  }
+  if (!res.ok) {
+    let detail = `请求失败（HTTP ${res.status}）`;
+    try {
+      const data: unknown = await res.json();
+      if (data && typeof data === "object" && "detail" in data) {
+        const raw = (data as { detail: unknown }).detail;
+        if (typeof raw === "string") detail = raw;
+        else if (Array.isArray(raw)) detail = "请求参数格式不正确，请检查输入";
+      }
+    } catch {
+      /* 响应不是 JSON，使用默认文案 */
+    }
+    throw new ApiError(detail, res.status);
+  }
+  return (await res.json()) as T;
+}
+
+export interface SettingsPatch {
+  ip_check_interval?: number;
+  keepalive_interval?: number;
+  auto_update?: boolean;
+}
+
+export const api = {
+  status: () => request<StatusResponse>("/status"),
+  apps: () => request<AppRecord[]>("/apps"),
+  addApp: (input: string) => request<AppRecord>("/apps", { method: "POST", body: { input } }),
+  setAppEnabled: (appId: string, enabled: boolean) =>
+    request<AppRecord>(`/apps/${encodeURIComponent(appId)}`, {
+      method: "PATCH",
+      body: { enabled },
+    }),
+  deleteApp: (appId: string) =>
+    request<{ ok: boolean; message: string }>(`/apps/${encodeURIComponent(appId)}`, {
+      method: "DELETE",
+    }),
+  checkIp: () => request<IpCheckResult>("/ip/check", { method: "POST" }),
+  updateIps: () => request<UpdateAllResult>("/ip/update", { method: "POST" }),
+  loginStart: () => request<LoginInfo>("/login/start", { method: "POST" }),
+  loginRefresh: () => request<LoginInfo>("/login/refresh", { method: "POST" }),
+  loginCaptcha: (code: string) =>
+    request<LoginInfo>("/login/captcha", { method: "POST", body: { code } }),
+  loginCancel: () => request<LoginInfo>("/login/cancel", { method: "POST" }),
+  logout: () => request<{ ok: boolean; message: string }>("/logout", { method: "POST" }),
+  events: (limit = 100) => request<EventRecord[]>(`/events?limit=${limit}`),
+  updateSettings: (patch: SettingsPatch) =>
+    request<SettingsInfo>("/settings", { method: "PATCH", body: patch }),
+};

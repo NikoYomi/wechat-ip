@@ -1,0 +1,38 @@
+services:
+  wechatip:
+    build: .
+    image: wechatip:latest
+    container_name: wechatip
+    restart: unless-stopped
+    ports:
+      - "8723:8723"
+    volumes:
+      - ./data:/app/data
+    environment:
+      TZ: Asia/Shanghai
+      # 以下均为可选覆盖项（不写则用括号内默认值）
+      # WECHATIP_IP_CHECK_INTERVAL: "180"          # 公网 IP 检测间隔（秒）
+      # WECHATIP_KEEPALIVE_INTERVAL: "300"       # Cookie 保活间隔（秒）
+      # WECHATIP_TRUSTED_IP_LIMIT: "3"           # 企业可信 IP 数量上限（超限时淘汰最旧）
+      # WECHATIP_AUTO_UPDATE: "1"                # IP 变化后自动更新（1/0）
+      # WECHATIP_IP_SOURCES: "https://myip.ipip.net,https://ddns.oray.com/checkip,https://ip.3322.net,https://4.ipw.cn"
+      # WECHATIP_TRUSTED_IP_SEPARATOR: ";"       # 写入可信 IP 文本框时的分隔符
+      # WECHATIP_SOURCE_TIMEOUT: "6"             # 单个 IP 查询源超时（秒）
+      # WECHATIP_LOGIN_QR_TTL: "115"             # 登录二维码有效期（秒）
+      # WECHATIP_HEADLESS: "1"                   # 无头模式（1/0）
+      # WECHATIP_WECOM_ORIGIN: "https://work.weixin.qq.com"
+      # WECHATIP_BROWSER_EXECUTABLE: ""          # 使用系统 Chrome/Chromium 时填其路径
+    # Docker 默认 /dev/shm 只有 64MB，Chromium 需要更大空间
+    shm_size: "256m"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8723/api/health', timeout=4).status == 200 else 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

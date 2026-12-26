@@ -124,9 +124,12 @@ class LoginManager:
             raise LoginFlowError("当前没有等待短信验证码的登录流程")
 
         page = self._page
+        frame = await self._captcha_frame(page)
+        if frame is None:
+            raise LoginFlowError("未找到短信验证码输入面板")
         try:
-            await self._type_captcha(page, code)
-            confirm = page.locator(CAPTCHA_CONFIRM_SELECTOR).first
+            await self._type_captcha(frame, code)
+            confirm = frame.locator(CAPTCHA_CONFIRM_SELECTOR).first
             await confirm.click(timeout=5000)
         except Exception as exc:  # noqa: BLE001
             raise LoginFlowError("提交验证码失败：" + scrub_message(str(exc), 120)) from exc
@@ -199,10 +202,10 @@ class LoginManager:
             mime = "image/png"
         return f"data:{mime};base64,{base64.b64encode(body).decode('ascii')}"
 
-    async def _type_captcha(self, page: Any, code: str) -> None:
+    async def _type_captcha(self, frame: Any, code: str) -> None:
         from playwright.async_api import Error as PlaywrightError
 
-        input_locator = page.locator(
+        input_locator = frame.locator(
             f"{CAPTCHA_PANEL_SELECTOR} input, input.js_captcha_input, #captcha_input"
         ).first
         typed = False
@@ -210,43 +213,50 @@ class LoginManager:
             if await input_locator.count() > 0 and await input_locator.is_visible():
                 await input_locator.click(timeout=3000)
                 await input_locator.fill("")
-                await page.keyboard.type(code, delay=110)
+                await frame.page.keyboard.type(code, delay=110)
                 typed = True
         except PlaywrightError:
             typed = False
         if not typed:
             try:
-                panel = page.locator(CAPTCHA_PANEL_SELECTOR).first
+                panel = frame.locator(CAPTCHA_PANEL_SELECTOR).first
                 if await panel.count() > 0:
                     await panel.click(timeout=3000)
             except PlaywrightError:
                 pass
-            await page.keyboard.type(code, delay=120)
+            await frame.page.keyboard.type(code, delay=120)
 
-    async def _captcha_visible(self, page: Any) -> bool:
+    async def _captcha_frame(self, page: Any) -> Any | None:
+        """验证码面板可能在主页面，也可能在二维码 iframe 内：两个位置都找。"""
         from playwright.async_api import Error as PlaywrightError
 
-        for selector in (CAPTCHA_PANEL_SELECTOR, CAPTCHA_CONFIRM_SELECTOR):
-            try:
-                locator = page.locator(selector).first
-                if await locator.count() > 0 and await locator.is_visible():
-                    return True
-            except PlaywrightError:
-                continue
-        return False
+        for frame in page.frames:
+            for selector in (CAPTCHA_PANEL_SELECTOR, CAPTCHA_CONFIRM_SELECTOR):
+                try:
+                    locator = frame.locator(selector).first
+                    if await locator.count() > 0 and await locator.is_visible():
+                        return frame
+                except PlaywrightError:
+                    continue
+        return None
+
+    async def _captcha_visible(self, page: Any) -> bool:
+        return await self._captcha_frame(page) is not None
 
     async def _captcha_error_text(self, page: Any) -> str:
         from playwright.async_api import Error as PlaywrightError
 
-        for selector in _CAPTCHA_ERROR_SELECTORS:
-            try:
-                locator = page.locator(selector).first
-                if await locator.count() > 0 and await locator.is_visible():
-                    text = (await locator.inner_text()).strip()
-                    if text:
-                        return scrub_message(text, 100)
-            except PlaywrightError:
-                continue
+        frames = list(page.frames)
+        for frame in frames:
+            for selector in _CAPTCHA_ERROR_SELECTORS:
+                try:
+                    locator = frame.locator(selector).first
+                    if await locator.count() > 0 and await locator.is_visible():
+                        text = (await locator.inner_text()).strip()
+                        if text:
+                            return scrub_message(text, 100)
+                except PlaywrightError:
+                    continue
         return ""
 
     # ---------- 轮询与收尾 ----------
