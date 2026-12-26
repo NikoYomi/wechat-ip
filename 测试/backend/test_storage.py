@@ -1,0 +1,199 @@
+"""配置、SQLite 存储、会话文件存储测试。"""
+
+import json
+import os
+import stat
+import time
+
+import pytest
+
+from wechatip.config import Settings
+from wechatip.db import Database, DuplicateAppError
+from wechatip.session import SessionStore
+
+
+class TestSettings:
+    def test_defaults(self, tmp_path):
+        settings = Settings.from_env({})
+        assert settings.port == 8723
+        assert settings.ip_check_interval == 180
+        assert settings.keepalive_interval == 300
+        assert settings.trusted_ip_limit == 3
+        assert settings.auto_update is True
+        assert settings.headless is True
+        assert settings.trusted_ip_separator == ";"
+        assert settings.login_qr_ttl == 115
+        assert settings.wecom_origin == "https://work.weixin.qq.com"
+        assert len(settings.ip_sources) >= 4
+        assert settings.db_path.name == "wechatip.db"
+        assert settings.session_path.name == "session.json"
+        assert settings.session_path.parent == settings.data_dir
+
+    def test_env_overrides(self, tmp_path):
+        settings = Settings.from_env(
+            {
+                "WECHATIP_DATA_DIR": str(tmp_path / "d"),
+                "WECHATIP_PORT": "9999",
+                "WECHATIP_IP_CHECK_INTERVAL": "600",
+                "WECHATIP_KEEPALIVE_INTERVAL": "120",
+                "WECHATIP_TRUSTED_IP_LIMIT": "10",
+                "WECHATIP_AUTO_UPDATE": "0",
+                "WECHATIP_HEADLESS": "false",
+                "WECHATIP_TRUSTED_IP_SEPARATOR": "\\n",
+                "WECHATIP_IP_SOURCES": "https://a.example/ip, https://b.example/ip ,",
+                "WECHATIP_WECOM_ORIGIN": "http://127.0.0.1:9000",
+                "WECHATIP_LOGIN_QR_TTL": "90",
+            }
+        )
+        assert settings.data_dir == tmp_path / "d"
+        assert settings.port == 9999
+        assert settings.ip_check_interval == 600
+        assert settings.keepalive_interval == 120
+        assert settings.trusted_ip_limit == 10
+        assert settings.auto_update is False
+        assert settings.headless is False
+        assert settings.trusted_ip_separator == "\n"
+        assert settings.ip_sources == ["https://a.example/ip", "https://b.example/ip"]
+        assert settings.wecom_origin == "http://127.0.0.1:9000"
+        assert settings.login_qr_ttl == 90
+
+    def test_invalid_numbers_raise(self):
+        with pytest.raises(ValueError):
+            Settings.from_env({"WECHATIP_IP_CHECK_INTERVAL": "abc"})
+        with pytest.raises(ValueError):
+            Settings.from_env({"WECHATIP_TRUSTED_IP_LIMIT": "0"})
+
+    def test_boolean_spellings(self):
+        for raw, expected in [("1", True), ("true", True), ("yes", True), ("0", False), ("false", False), ("no", False)]:
+            assert Settings.from_env({"WECHATIP_AUTO_UPDATE": raw}).auto_update is expected
+
+
+def make_db(tmp_path) -> Database:
+    return Database(tmp_path / "test.db")
+
+
+class TestDatabase:
+    def test_kv_roundtrip_json_values(self, tmp_path):
+        db = make_db(tmp_path)
+        db.set_kv("last_ip", "192.0.2.1")
+        db.set_kv("meta", {"a": [1, 2], "b": True})
+        db.set_kv("flag", False)
+        assert db.get_kv("last_ip") == "192.0.2.1"
+        assert db.get_kv("meta") == {"a": [1, 2], "b": True}
+        assert db.get_kv("flag") is False
+        assert db.get_kv("missing") is None
+        assert db.get_kv("missing", "fallback") == "fallback"
+
+    def test_kv_persists_across_connections(self, tmp_path):
+        path = tmp_path / "test.db"
+        db = Database(path)
+        db.set_kv("k", "v")
+        db.close()
+        db2 = Database(path)
+        assert db2.get_kv("k") == "v"
+        db2.close()
+
+    def test_apps_crud(self, tmp_path):
+        db = make_db(tmp_path)
+        app = db.add_app("1000002")
+        assert app.app_id == "1000002"
+        assert app.enabled is True
+        assert app.last_status == "never"
+        assert app.last_run_at is None
+
+        listed = db.list_apps()
+        assert [a.app_id for a in listed] == ["1000002"]
+
+        updated = db.set_app_enabled("1000002", False)
+        assert updated is not None and updated.enabled is False
+        assert db.get_app("1000002").enabled is False
+        assert db.set_app_enabled("9999999", False) is None
+
+        assert db.delete_app("1000002") is True
+        assert db.delete_app("1000002") is False
+        assert db.list_apps() == []
+
+    def test_duplicate_app_raises(self, tmp_path):
+        db = make_db(tmp_path)
+        db.add_app("1000002")
+        with pytest.raises(DuplicateAppError):
+            db.add_app("1000002")
+
+    def test_record_app_result(self, tmp_path):
+        db = make_db(tmp_path)
+        db.add_app("1000002")
+        db.record_app_result("1000002", True, "更新成功：192.0.2.1", 1000.0)
+        app = db.get_app("1000002")
+        assert app.last_status == "success"
+        assert app.last_message == "更新成功：192.0.2.1"
+        assert app.last_run_at == 1000.0
+        assert app.last_success_at == 1000.0
+
+        db.record_app_result("1000002", False, "失败原因", 2000.0)
+        app = db.get_app("1000002")
+        assert app.last_status == "failed"
+        assert app.last_run_at == 2000.0
+        assert app.last_success_at == 1000.0  # 保留上次成功时间
+
+        assert db.record_app_result("nope", True, "x") is False
+
+    def test_events_newest_first_and_limit(self, tmp_path):
+        db = make_db(tmp_path)
+        for i in range(5):
+            db.add_event("info", "ip", f"事件{i}", ts=1000.0 + i)
+        events = db.list_events(limit=3)
+        assert [e["message"] for e in events] == ["事件4", "事件3", "事件2"]
+        assert set(events[0]) >= {"id", "ts", "level", "category", "message"}
+
+    def test_events_pruned_to_500(self, tmp_path):
+        db = make_db(tmp_path)
+        for i in range(520):
+            db.add_event("info", "system", f"e{i}", ts=float(i))
+        events = db.list_events(limit=1000)
+        assert len(events) == 500
+        assert events[0]["message"] == "e519"
+        assert events[-1]["message"] == "e20"
+
+    def test_events_returned_in_order_for_same_timestamp(self, tmp_path):
+        db = make_db(tmp_path)
+        db.add_event("info", "system", "first", ts=1.0)
+        db.add_event("info", "system", "second", ts=1.0)
+        assert [e["message"] for e in db.list_events(limit=10)] == ["second", "first"]
+
+
+class TestSessionStore:
+    def test_save_load_roundtrip_and_permissions(self, tmp_path):
+        store = SessionStore(tmp_path / "nested" / "session.json")
+        assert store.exists() is False
+        assert store.load() is None
+
+        state = {"cookies": [{"name": "sid", "value": "fake-value", "domain": ".work.weixin.qq.com"}], "origins": []}
+        store.save(state)
+        assert store.load() == state
+        mode = stat.S_IMODE(os.stat(store.path).st_mode)
+        assert mode == 0o600
+
+    def test_overwrite_atomic_leaves_no_temp_files(self, tmp_path):
+        store = SessionStore(tmp_path / "session.json")
+        store.save({"cookies": [{"name": "a", "value": "1"}]})
+        store.save({"cookies": [{"name": "b", "value": "2"}]})
+        assert store.load() == {"cookies": [{"name": "b", "value": "2"}]}
+        assert [p.name for p in tmp_path.iterdir()] == ["session.json"]
+
+    def test_corrupt_file_loads_as_none(self, tmp_path):
+        store = SessionStore(tmp_path / "session.json")
+        store.path.write_text("{not json", encoding="utf-8")
+        assert store.load() is None
+        assert store.exists() is False
+
+    def test_wrong_shape_loads_as_none(self, tmp_path):
+        store = SessionStore(tmp_path / "session.json")
+        store.path.write_text(json.dumps({"foo": "bar"}), encoding="utf-8")
+        assert store.load() is None
+
+    def test_delete(self, tmp_path):
+        store = SessionStore(tmp_path / "session.json")
+        store.save({"cookies": []})
+        assert store.delete() is True
+        assert store.delete() is False
+        assert store.load() is None

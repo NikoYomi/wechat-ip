@@ -1,0 +1,226 @@
+"""SQLite 存储：kv 状态、应用、事件日志。"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+MAX_EVENTS = 500
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS kv (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS apps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    app_id TEXT NOT NULL UNIQUE,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_status TEXT NOT NULL DEFAULT 'never',
+    last_message TEXT NOT NULL DEFAULT '',
+    last_run_at REAL,
+    last_success_at REAL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    level TEXT NOT NULL,
+    category TEXT NOT NULL,
+    message TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_ts ON events (ts DESC, id DESC);
+"""
+
+VALID_LEVELS = ("info", "success", "warning", "error")
+
+
+class DuplicateAppError(Exception):
+    """应用 ID 已存在。"""
+
+
+@dataclass
+class AppRecord:
+    id: int
+    app_id: str
+    enabled: bool
+    last_status: str
+    last_message: str
+    last_run_at: float | None
+    last_success_at: float | None
+    created_at: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "app_id": self.app_id,
+            "enabled": self.enabled,
+            "last_status": self.last_status,
+            "last_message": self.last_message,
+            "last_run_at": self.last_run_at,
+            "last_success_at": self.last_success_at,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> AppRecord:
+        return cls(
+            id=row["id"],
+            app_id=row["app_id"],
+            enabled=bool(row["enabled"]),
+            last_status=row["last_status"],
+            last_message=row["last_message"],
+            last_run_at=row["last_run_at"],
+            last_success_at=row["last_success_at"],
+            created_at=row["created_at"],
+        )
+
+
+class Database:
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.executescript(_SCHEMA)
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    # ---------- kv ----------
+    def get_kv(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return default
+        try:
+            return json.loads(row["value"])
+        except json.JSONDecodeError:
+            return default
+
+    def set_kv(self, key: str, value: Any) -> None:
+        payload = json.dumps(value, ensure_ascii=False)
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO kv (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, payload),
+            )
+            self._conn.commit()
+
+    # ---------- apps ----------
+    def list_apps(self) -> list[AppRecord]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM apps ORDER BY id ASC").fetchall()
+        return [AppRecord.from_row(r) for r in rows]
+
+    def get_app(self, app_id: str) -> AppRecord | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM apps WHERE app_id = ?", (app_id,)).fetchone()
+        return AppRecord.from_row(row) if row else None
+
+    def add_app(self, app_id: str, created_at: float | None = None) -> AppRecord:
+        ts = time.time() if created_at is None else created_at
+        with self._lock:
+            try:
+                self._conn.execute(
+                    "INSERT INTO apps (app_id, enabled, created_at) VALUES (?, 1, ?)",
+                    (app_id, ts),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise DuplicateAppError(f"应用 {app_id} 已在列表中") from exc
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM apps WHERE app_id = ?", (app_id,)).fetchone()
+        return AppRecord.from_row(row)
+
+    def set_app_enabled(self, app_id: str, enabled: bool) -> AppRecord | None:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE apps SET enabled = ? WHERE app_id = ?", (1 if enabled else 0, app_id)
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute("SELECT * FROM apps WHERE app_id = ?", (app_id,)).fetchone()
+        return AppRecord.from_row(row)
+
+    def delete_app(self, app_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM apps WHERE app_id = ?", (app_id,))
+            self._conn.commit()
+        return cur.rowcount > 0
+
+    def record_app_result(
+        self, app_id: str, ok: bool, message: str, ts: float | None = None
+    ) -> bool:
+        ts = time.time() if ts is None else ts
+        status = "success" if ok else "failed"
+        with self._lock:
+            if ok:
+                cur = self._conn.execute(
+                    "UPDATE apps SET last_status = ?, last_message = ?, last_run_at = ?, "
+                    "last_success_at = ? WHERE app_id = ?",
+                    (status, message, ts, ts, app_id),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE apps SET last_status = ?, last_message = ?, last_run_at = ? "
+                    "WHERE app_id = ?",
+                    (status, message, ts, app_id),
+                )
+            self._conn.commit()
+        return cur.rowcount > 0
+
+    # ---------- events ----------
+    def add_event(
+        self,
+        level: str,
+        category: str,
+        message: str,
+        ts: float | None = None,
+    ) -> int:
+        ts = time.time() if ts is None else ts
+        if level not in VALID_LEVELS:
+            level = "info"
+        message = message[:1000]
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO events (ts, level, category, message) VALUES (?, ?, ?, ?)",
+                (ts, level, category, message),
+            )
+            event_id = int(cur.lastrowid or 0)
+            self._conn.execute(
+                "DELETE FROM events WHERE id NOT IN "
+                "(SELECT id FROM events ORDER BY ts DESC, id DESC LIMIT ?)",
+                (MAX_EVENTS,),
+            )
+            self._conn.commit()
+        return event_id
+
+    def list_events(self, limit: int = 100, level: str | None = None) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), MAX_EVENTS))
+        with self._lock:
+            if level:
+                rows = self._conn.execute(
+                    "SELECT id, ts, level, category, message FROM events "
+                    "WHERE level = ? ORDER BY ts DESC, id DESC LIMIT ?",
+                    (level, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT id, ts, level, category, message FROM events "
+                    "ORDER BY ts DESC, id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [dict(r) for r in rows]

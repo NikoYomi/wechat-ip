@@ -1,0 +1,135 @@
+"""运行配置（环境变量驱动，带合理默认值）。"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .ip_service import DEFAULT_IP_SOURCES
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+_TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off", ""}
+
+
+def _parse_int(env: Mapping[str, str], name: str, default: int) -> int:
+    raw = env.get(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return int(str(raw).strip())
+    except ValueError as exc:
+        raise ValueError(f"环境变量 {name} 必须是整数，当前值：{raw!r}") from exc
+
+
+def _parse_float(env: Mapping[str, str], name: str, default: float) -> float:
+    raw = env.get(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return float(str(raw).strip())
+    except ValueError as exc:
+        raise ValueError(f"环境变量 {name} 必须是数字，当前值：{raw!r}") from exc
+
+
+def _parse_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = env.get(name)
+    if raw is None:
+        return default
+    text = str(raw).strip().lower()
+    if text in _TRUE:
+        return True
+    if text in _FALSE:
+        return False
+    raise ValueError(f"环境变量 {name} 必须是布尔值（1/0/true/false），当前值：{raw!r}")
+
+
+def _parse_separator(env: Mapping[str, str], name: str, default: str) -> str:
+    raw = env.get(name)
+    if raw is None:
+        return default
+    text = raw.replace("\\n", "\n").replace("\\t", "\t")
+    if text == "":
+        raise ValueError(f"环境变量 {name} 不能为空")
+    return text
+
+
+@dataclass
+class Settings:
+    data_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "data")
+    host: str = "0.0.0.0"
+    port: int = 8723
+    ip_check_interval: int = 180
+    keepalive_interval: int = 300
+    trusted_ip_limit: int = 3
+    auto_update: bool = True
+    ip_sources: list[str] = field(default_factory=lambda: list(DEFAULT_IP_SOURCES))
+    source_timeout: float = 6.0
+    trusted_ip_separator: str = ";"
+    headless: bool = True
+    wecom_origin: str = "https://work.weixin.qq.com"
+    user_agent: str = DEFAULT_USER_AGENT
+    login_qr_ttl: int = 115
+    static_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "web" / "dist")
+    scheduler_enabled: bool = True
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "wechatip.db"
+
+    @property
+    def session_path(self) -> Path:
+        return self.data_dir / "session.json"
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
+        env = os.environ if env is None else env
+
+        data_dir = Path(env.get("WECHATIP_DATA_DIR") or (PROJECT_ROOT / "data")).expanduser()
+        static_dir = Path(env.get("WECHATIP_STATIC_DIR") or (PROJECT_ROOT / "web" / "dist"))
+        sources_raw = env.get("WECHATIP_IP_SOURCES")
+        if sources_raw is not None and sources_raw.strip() != "":
+            ip_sources = [s.strip() for s in sources_raw.split(",") if s.strip()]
+        else:
+            ip_sources = list(DEFAULT_IP_SOURCES)
+
+        trusted_ip_limit = _parse_int(env, "WECHATIP_TRUSTED_IP_LIMIT", 3)
+        if trusted_ip_limit <= 0:
+            raise ValueError("WECHATIP_TRUSTED_IP_LIMIT 必须为正整数")
+
+        ip_check_interval = _parse_int(env, "WECHATIP_IP_CHECK_INTERVAL", 180)
+        keepalive_interval = _parse_int(env, "WECHATIP_KEEPALIVE_INTERVAL", 300)
+        login_qr_ttl = _parse_int(env, "WECHATIP_LOGIN_QR_TTL", 115)
+        if ip_check_interval < 30:
+            raise ValueError("WECHATIP_IP_CHECK_INTERVAL 不能小于 30 秒")
+        if keepalive_interval < 30:
+            raise ValueError("WECHATIP_KEEPALIVE_INTERVAL 不能小于 30 秒")
+        if login_qr_ttl < 30:
+            raise ValueError("WECHATIP_LOGIN_QR_TTL 不能小于 30 秒")
+
+        return cls(
+            data_dir=data_dir,
+            host=env.get("WECHATIP_HOST", "0.0.0.0"),
+            port=_parse_int(env, "WECHATIP_PORT", 8723),
+            ip_check_interval=ip_check_interval,
+            keepalive_interval=keepalive_interval,
+            trusted_ip_limit=trusted_ip_limit,
+            auto_update=_parse_bool(env, "WECHATIP_AUTO_UPDATE", True),
+            ip_sources=ip_sources,
+            source_timeout=_parse_float(env, "WECHATIP_SOURCE_TIMEOUT", 6.0),
+            trusted_ip_separator=_parse_separator(env, "WECHATIP_TRUSTED_IP_SEPARATOR", ";"),
+            headless=_parse_bool(env, "WECHATIP_HEADLESS", True),
+            wecom_origin=(env.get("WECHATIP_WECOM_ORIGIN") or "https://work.weixin.qq.com").rstrip("/"),
+            user_agent=env.get("WECHATIP_USER_AGENT") or DEFAULT_USER_AGENT,
+            login_qr_ttl=login_qr_ttl,
+            static_dir=static_dir,
+            scheduler_enabled=_parse_bool(env, "WECHATIP_SCHEDULER_ENABLED", True),
+        )
