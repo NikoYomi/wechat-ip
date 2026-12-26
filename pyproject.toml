@@ -29,5 +29,6 @@ where = ["backend"]
 [tool.pytest.ini_options]
 testpaths = ["测试/backend"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 addopts = "-q"
 filterwarnings = ["error::DeprecationWarning"]
