@@ -86,3 +86,13 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Ensure GHCR package is public
+        # 让 NAS 等设备可以匿名 docker pull ghcr.io/nikoyomi/wechat-ip:latest（失败不影响镜像构建）。
+        continue-on-error: true
+        run: |
+          curl -sS -X PATCH \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/user/packages/container/wechat-ip" \
+            -d '{"visibility":"public"}'
