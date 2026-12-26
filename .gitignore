@@ -1,0 +1,32 @@
+# 运行时数据（cookie 会话、SQLite 数据库）
+data/
+*.db
+*.db-wal
+*.db-shm
+session.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / 前端
+node_modules/
+web/dist/
+web/.vite/
+*.tsbuildinfo
+
+# 测试临时产物与截图
+测试/tmp/
+测试/screenshots/*.tmp
+测试/**/__pycache__/
+
+# 系统与编辑器
+.DS_Store
+.idea/
+.vscode/
