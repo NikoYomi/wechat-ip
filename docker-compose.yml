@@ -5,7 +5,8 @@
 #   docker compose up -d --build
 services:
   wechatip:
-    image: ghcr.io/nikoyomi/wechat-ip:latest
+    # 默认使用 GitHub Actions 构建的 GHCR 镜像；可用 WECHATIP_IMAGE 覆盖（如国内镜像源）
+    image: ${WECHATIP_IMAGE:-ghcr.io/nikoyomi/wechat-ip:latest}
     build: .
     container_name: wechatip
     restart: unless-stopped

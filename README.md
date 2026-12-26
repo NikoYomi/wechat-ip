@@ -176,7 +176,7 @@ docker compose up -d --build
 docker compose logs -f wechatip
 ```
 
-`docker-compose.yml` 的 `image` 为 `ghcr.io/nikoyomi/wechat-ip:latest`，同时保留 `build: .` 作为本地构建后备：执行过 `docker compose pull` 后 `up -d` 会直接使用拉取到的镜像；修改源码后想本地重建再用 `docker compose up -d --build`。
+`docker-compose.yml` 的 `image` 为 `ghcr.io/nikoyomi/wechat-ip:latest`（可用环境变量 `WECHATIP_IMAGE` 覆盖，例如国内访问 ghcr.io 慢时可设 `WECHATIP_IMAGE=ghcr.nju.edu.cn/nikoyomi/wechat-ip:latest` 或写进 `.env`），同时保留 `build: .` 作为本地构建后备：执行过 `docker compose pull` 后 `up -d` 会直接使用拉取到的镜像；修改源码后想本地重建再用 `docker compose up -d --build`。
 
 启动后访问：**`http://<NAS_IP>:8723`**
 
