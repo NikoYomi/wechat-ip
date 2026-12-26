@@ -81,6 +81,18 @@ class Settings:
     static_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "web" / "dist")
     scheduler_enabled: bool = True
     browser_executable: str | None = None
+    # 企业微信通知（应用消息 API）
+    wecom_api_origin: str = "https://qyapi.weixin.qq.com"
+    notify_enabled: bool = False
+    notify_corpid: str = ""
+    notify_agent_id: int = 0
+    notify_secret: str = ""
+    notify_touser: str = "@all"
+    notify_base_url: str = ""
+    notify_max_qr_pushes: int = 5
+    notify_min_interval: int = 30
+    # 版本检查（GitHub Releases）；空表示使用默认仓库的 releases/latest
+    update_url: str = ""
 
     @property
     def db_path(self) -> Path:
@@ -116,6 +128,16 @@ class Settings:
         if login_qr_ttl < 30:
             raise ValueError("WECHATIP_LOGIN_QR_TTL 不能小于 30 秒")
 
+        notify_agent_id = _parse_int(env, "WECHATIP_NOTIFY_AGENT_ID", 0)
+        if notify_agent_id < 0:
+            raise ValueError("WECHATIP_NOTIFY_AGENT_ID 不能为负数")
+        notify_max_pushes = _parse_int(env, "WECHATIP_NOTIFY_MAX_PUSHES", 5)
+        if not 1 <= notify_max_pushes <= 20:
+            raise ValueError("WECHATIP_NOTIFY_MAX_PUSHES 需在 1–20 之间")
+        notify_min_interval = _parse_int(env, "WECHATIP_NOTIFY_MIN_INTERVAL", 30)
+        if not 0 <= notify_min_interval <= 3600:
+            raise ValueError("WECHATIP_NOTIFY_MIN_INTERVAL 需在 0–3600 秒之间")
+
         return cls(
             data_dir=data_dir,
             host=env.get("WECHATIP_HOST", "0.0.0.0"),
@@ -134,4 +156,14 @@ class Settings:
             static_dir=static_dir,
             scheduler_enabled=_parse_bool(env, "WECHATIP_SCHEDULER_ENABLED", True),
             browser_executable=(env.get("WECHATIP_BROWSER_EXECUTABLE") or None),
+            wecom_api_origin=(env.get("WECHATIP_WECOM_API_ORIGIN") or "https://qyapi.weixin.qq.com").rstrip("/"),
+            notify_enabled=_parse_bool(env, "WECHATIP_NOTIFY_ENABLED", False),
+            notify_corpid=(env.get("WECHATIP_NOTIFY_CORPID") or "").strip(),
+            notify_agent_id=notify_agent_id,
+            notify_secret=(env.get("WECHATIP_NOTIFY_SECRET") or "").strip(),
+            notify_touser=(env.get("WECHATIP_NOTIFY_TOUSER") or "@all").strip() or "@all",
+            notify_base_url=(env.get("WECHATIP_NOTIFY_BASE_URL") or "").strip().rstrip("/"),
+            notify_max_qr_pushes=notify_max_pushes,
+            notify_min_interval=notify_min_interval,
+            update_url=(env.get("WECHATIP_UPDATE_URL") or "").strip(),
         )

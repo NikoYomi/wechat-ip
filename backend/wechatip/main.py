@@ -18,8 +18,10 @@ from .config import Settings
 from .db import Database
 from .ip_service import IpDetector
 from .login import LoginManager
+from .notify import NotifyCoordinator
 from .scheduler import BusyError, Scheduler
 from .session import SessionStore
+from .version import VersionChecker, get_version
 from .wecom import WeComAutomation
 
 logger = logging.getLogger("wechatip")
@@ -31,6 +33,9 @@ def create_app(
     detector: IpDetector | None = None,
     automation=None,
     login_manager=None,
+    notifier=None,
+    notify_poll_interval: float = 0.5,
+    version_checker: VersionChecker | None = None,
     start_scheduler: bool | None = None,
 ) -> FastAPI:
     """构造应用。
@@ -61,6 +66,10 @@ def create_app(
         actual_automation = automation or WeComAutomation(browser, settings, session, db)
 
         async def on_login_success() -> None:
+            notify_ref = getattr(app.state, "notify", None)
+            if notify_ref is not None:
+                # 清除「主动退出」静默与推送次数上限标记
+                notify_ref.handle_login_success()
             scheduler_ref = getattr(app.state, "scheduler", None)
             if scheduler_ref is None:
                 return
@@ -79,6 +88,19 @@ def create_app(
             actual_automation,
             settings,
         )
+        notify = NotifyCoordinator(
+            settings,
+            db,
+            session,
+            scheduler,
+            actual_login,
+            notifier=notifier,
+            poll_interval=notify_poll_interval,
+        )
+        scheduler.on_session_invalid = notify.handle_session_invalid
+        checker = version_checker or VersionChecker(
+            current_version=get_version(), update_url=settings.update_url or None
+        )
 
         app.state.settings = settings
         app.state.db = db
@@ -87,14 +109,20 @@ def create_app(
         app.state.automation = actual_automation
         app.state.login = actual_login
         app.state.scheduler = scheduler
+        app.state.notify = notify
+        app.state.version_checker = checker
         app.state.started_at = time.time()
 
         if should_start:
             scheduler.start()
             db.add_event("info", "system", "WeChatIP 已启动，后台检测与保活已开始")
+        # 启动时检查会话：未登录/已过期且启用了通知 → 自动推送登录二维码
+        await notify.startup()
         try:
             yield
         finally:
+            with contextlib.suppress(Exception):
+                await notify.shutdown()
             await scheduler.stop()
             shutdown = getattr(actual_login, "shutdown", None)
             if shutdown is not None:
@@ -112,6 +140,24 @@ def create_app(
         redoc_url=None,
     )
     app.include_router(api_router)
+
+    @app.middleware("http")
+    async def capture_site_origin(request, call_next):
+        """记住浏览器访问本站时使用的地址，通知消息里的链接在未配置站点地址时用它。"""
+        response = await call_next(request)
+        try:
+            host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+            scheme = request.headers.get("x-forwarded-proto") or request.url.scheme
+            if host and scheme in ("http", "https"):
+                origin = f"{scheme}://{host}".rstrip("/")
+                if origin != getattr(app.state, "site_origin_hint", None):
+                    db = getattr(app.state, "db", None)
+                    if db is not None:
+                        app.state.site_origin_hint = origin
+                        db.set_kv("site_origin_hint", origin)
+        except Exception:  # noqa: BLE001 - 记录来源失败不影响请求
+            logger.debug("记录站点地址失败", exc_info=True)
+        return response
 
     @app.api_route(
         "/api/{path:path}",
@@ -164,6 +210,10 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    # httpx 在 INFO 级别会打印包含查询串的完整 URL（gettoken 的 corpsecret 在查询串里），
+    # 这类日志必须压到 WARNING 以上，避免 Secret 出现在容器日志里。
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     settings = Settings.from_env()
     uvicorn.run(app, host=settings.host, port=settings.port, log_level="info")
 

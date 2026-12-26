@@ -6,6 +6,7 @@ import type {
   SettingsInfo,
   StatusResponse,
   UpdateAllResult,
+  VersionInfo,
 } from "./types";
 
 export class ApiError extends Error {
@@ -62,10 +63,25 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   return (await res.json()) as T;
 }
 
+export interface NotifySettingsPatch {
+  enabled?: boolean;
+  corpid?: string;
+  agent_id?: number | string;
+  secret?: string;
+  touser?: string;
+  base_url?: string;
+}
+
 export interface SettingsPatch {
   ip_check_interval?: number;
   keepalive_interval?: number;
   auto_update?: boolean;
+  notify?: NotifySettingsPatch;
+}
+
+export interface NotifyTestResult {
+  ok: boolean;
+  message: string;
 }
 
 export const api = {
@@ -92,4 +108,6 @@ export const api = {
   events: (limit = 100) => request<EventRecord[]>(`/events?limit=${limit}`),
   updateSettings: (patch: SettingsPatch) =>
     request<SettingsInfo>("/settings", { method: "PATCH", body: patch }),
+  testNotify: () => request<NotifyTestResult>("/settings/notify/test", { method: "POST" }),
+  version: (force = false) => request<VersionInfo>(`/version${force ? "?force=1" : ""}`),
 };

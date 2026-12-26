@@ -56,6 +56,8 @@ export function LoginModal({
   const inputRef = useRef<HTMLInputElement>(null);
   const loginRef = useRef<LoginInfo | null>(login);
   loginRef.current = login;
+  const nowSecRef = useRef(nowSec);
+  nowSecRef.current = nowSec;
   const staleLoginRef = useRef<LoginInfo | null>(null);
   const successHandledRef = useRef(false);
   const closeTimerRef = useRef<number | null>(null);
@@ -81,12 +83,11 @@ export function LoginModal({
     void refresh();
   }, [onClose, refresh]);
 
-  // 打开时重新生成二维码
+  // 打开时：若已有进行中的登录流程（例如通知推送的二维码 / 等待验证码）则直接复用，
+  // 否则重新生成二维码
   useEffect(() => {
     if (!open) return;
     successHandledRef.current = false;
-    staleLoginRef.current = loginRef.current;
-    setStarted(false);
     const timer = closeTimerRef.current;
     if (timer) {
       window.clearTimeout(timer);
@@ -95,6 +96,26 @@ export function LoginModal({
     setCode("");
     setCaptchaError(null);
     setStartError(null);
+
+    const current = loginRef.current;
+    const reusable =
+      current !== null &&
+      (current.state === "need_captcha" ||
+        (current.state === "qr_pending" &&
+          Boolean(current.qr_image) &&
+          current.expires_at != null &&
+          current.expires_at > nowSecRef.current + 1));
+    if (reusable) {
+      // 复用共享会话中的登录流程（通知流程/其它页面打开的弹窗）
+      staleLoginRef.current = null;
+      setStarting(false);
+      setStarted(true);
+      void refresh();
+      return;
+    }
+
+    staleLoginRef.current = current;
+    setStarted(false);
     setStarting(true);
     let cancelled = false;
     (async () => {

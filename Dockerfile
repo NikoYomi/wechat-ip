@@ -11,17 +11,24 @@ RUN npm run build
 # ---------- 阶段二：运行镜像（后端 + 无头浏览器） ----------
 FROM python:3.12-slim AS runtime
 
+# 版本号：GitHub Actions 构建镜像时通过 --build-arg APP_VERSION=x.y.z 注入
+# （tag 触发的构建注入 tag 版本，分支构建注入 pyproject 版本）。
+# 不传时为空，应用回退读取安装包元数据里的 pyproject 版本（单一来源）。
+ARG APP_VERSION=""
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     DEBIAN_FRONTEND=noninteractive \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     WECHATIP_DATA_DIR=/app/data \
+    WECHATIP_VERSION=${APP_VERSION} \
     TZ=Asia/Shanghai
 
 WORKDIR /app
 
 COPY pyproject.toml ./
+COPY LICENSE ./
 COPY backend ./backend
 
 # Playwright 驱动自带的 node 二进制依赖 libatomic1 / libstdc++6 / libgcc-s1，

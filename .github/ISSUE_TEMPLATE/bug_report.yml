@@ -1,0 +1,45 @@
+name: 问题反馈
+description: 报告 Bug 或使用问题（请勿粘贴 Cookie、Secret、真实公网 IP 等敏感信息）
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先确认：
+        - 已阅读 README 的「常见问题」与「待真实环境验证清单」；
+        - **不要粘贴 Cookie、应用 Secret、真实公网 IP 等敏感信息**（日志可用 `docker compose logs wechatip` 查看，其中的链接/密钥请自行打码）。
+  - type: input
+    id: version
+    attributes:
+      label: WeChatIP 版本
+      description: 页面左下角或「设置 → 关于与版本」可见
+      placeholder: 例如 v0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: deploy
+    attributes:
+      label: 部署方式
+      options:
+        - Docker Compose（GHCR 镜像）
+        - Docker Compose（本地构建）
+        - 直接运行（uv / python）
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 问题描述
+      description: 发生了什么、期望是什么
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / 相关事件日志
+      description: 页面「事件日志」里对应时间段的记录（去掉敏感信息）
+  - type: textarea
+    id: env
+    attributes:
+      label: 运行环境
+      placeholder: NAS 型号 / 系统版本 / 浏览器等

@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from .app_ids import normalize_app_input
 from .db import VALID_LEVELS, DuplicateAppError
 from .login import LoginFlowError
+from .notify import load_notify_config, public_notify_settings
 from .scheduler import BusyError
 
 router = APIRouter(prefix="/api")
@@ -27,10 +28,32 @@ class CaptchaBody(BaseModel):
     code: str
 
 
+class NotifyPatchBody(BaseModel):
+    enabled: bool | None = None
+    corpid: str | None = None
+    agent_id: int | str | None = None
+    secret: str | None = None
+    touser: str | None = None
+    base_url: str | None = None
+
+
 class SettingsPatchBody(BaseModel):
     ip_check_interval: int | None = None
     keepalive_interval: int | None = None
     auto_update: bool | None = None
+    notify: NotifyPatchBody | None = None
+
+
+def _settings_payload(app) -> dict:
+    """调度器设置 + 通知设置（通知部分绝不包含 Secret 明文）。"""
+    payload = app.state.scheduler.effective_settings()
+    notify = getattr(app.state, "notify", None)
+    if notify is not None:
+        payload["notify"] = notify.public_settings()
+    else:
+        cfg = load_notify_config(app.state.settings, app.state.db)
+        payload["notify"] = public_notify_settings(cfg)
+    return payload
 
 
 def build_status(app) -> dict:
@@ -62,7 +85,7 @@ def build_status(app) -> dict:
         },
         "login": state.login.to_public(),
         "scheduler": {"running": scheduler.is_running, "busy": scheduler.busy},
-        "settings": scheduler.effective_settings(),
+        "settings": _settings_payload(app),
         "apps_summary": {
             "total": len(apps),
             "enabled": len(enabled),
@@ -168,6 +191,10 @@ async def login_cancel(request: Request) -> dict:
 @router.post("/logout")
 async def logout(request: Request) -> dict:
     state = request.app.state
+    notify = getattr(state, "notify", None)
+    if notify is not None:
+        # 先标记静默并取消通知流程，再清登录与会话，避免退出触发二维码推送
+        await notify.handle_logout()
     await state.login.cancel()
     state.automation.clear_session()
     return {"ok": True, "message": "已退出登录，本地会话已清除"}
@@ -188,13 +215,49 @@ def list_events(
 # ---------- 设置 ----------
 @router.get("/settings")
 def get_settings(request: Request) -> dict:
-    return request.app.state.scheduler.effective_settings()
+    return _settings_payload(request.app)
 
 
 @router.patch("/settings")
-def patch_settings(request: Request, body: SettingsPatchBody) -> dict:
-    patch = body.model_dump(exclude_none=True)
-    try:
-        return request.app.state.scheduler.apply_settings(patch)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+async def patch_settings(request: Request, body: SettingsPatchBody) -> dict:
+    state = request.app.state
+    data = body.model_dump(exclude_none=True)
+    notify_patch = data.pop("notify", None)
+    if notify_patch and getattr(state, "notify", None) is not None:
+        try:
+            await state.notify.update_config(notify_patch)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if data:
+        try:
+            state.scheduler.apply_settings(data)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _settings_payload(request.app)
+
+
+@router.post("/settings/notify/test")
+async def test_notify(request: Request) -> dict:
+    notify = getattr(request.app.state, "notify", None)
+    if notify is None:
+        raise HTTPException(status_code=400, detail="通知功能未初始化")
+    cfg = notify.config()
+    if not cfg.configured:
+        raise HTTPException(
+            status_code=400,
+            detail="请先填写并保存：" + "、".join(cfg.missing_fields()) + " 后再发送测试消息",
+        )
+    return await notify.test_notify()
+
+
+# ---------- 版本检查 ----------
+@router.get("/version")
+async def version_info(request: Request, force: int = Query(default=0)) -> dict:
+    checker = getattr(request.app.state, "version_checker", None)
+    if checker is None:
+        from .version import VersionChecker
+
+        checker = VersionChecker()
+        request.app.state.version_checker = checker
+    info = await checker.check(force=bool(force))
+    return info.to_dict()

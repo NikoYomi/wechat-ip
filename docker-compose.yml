@@ -1,7 +1,12 @@
+# 镜像由 GitHub Actions 构建并推送到 GHCR（.github/workflows/docker-publish.yml）。
+# 在 NAS 上使用 GitHub 构建好的镜像（推荐）：
+#   docker compose pull && docker compose up -d
+# 也可以本地从源码构建（需要访问 npm / PyPI / Playwright CDN）：
+#   docker compose up -d --build
 services:
   wechatip:
+    image: ghcr.io/nikoyomi/wechat-ip:latest
     build: .
-    image: wechatip:latest
     container_name: wechatip
     restart: unless-stopped
     ports:
@@ -22,6 +27,19 @@ services:
       # WECHATIP_HEADLESS: "1"                   # 无头模式（1/0）
       # WECHATIP_WECOM_ORIGIN: "https://work.weixin.qq.com"
       # WECHATIP_BROWSER_EXECUTABLE: ""          # 使用系统 Chrome/Chromium 时填其路径
+      # ---- 企业微信通知 ----
+      # WECHATIP_NOTIFY_ENABLED: "0"             # 默认不启用，也可在页面「设置」中配置
+      # WECHATIP_NOTIFY_CORPID: ""               # 企业ID
+      # WECHATIP_NOTIFY_AGENT_ID: "0"            # 应用 AgentId
+      # WECHATIP_NOTIFY_SECRET: ""               # 应用 Secret（也可在页面填写，只写不读）
+      # WECHATIP_NOTIFY_TOUSER: "@all"           # 接收人，多个用 | 分隔
+      # WECHATIP_NOTIFY_BASE_URL: ""             # 站点地址（消息里的链接），留空自动取访问地址
+      # WECHATIP_NOTIFY_MAX_PUSHES: "5"          # 一次失效事件最多连续推送二维码次数
+      # WECHATIP_NOTIFY_MIN_INTERVAL: "30"       # 二维码两次推送的最小间隔（秒）
+      # WECHATIP_WECOM_API_ORIGIN: "https://qyapi.weixin.qq.com"
+      # ---- 版本检查 ----
+      # WECHATIP_UPDATE_URL: "NikoYomi/wechat-ip" # 检查更新的仓库（owner/repo 或完整 releases/latest API 地址）
+      # WECHATIP_VERSION: ""                     # 覆盖版本号（镜像默认取 pyproject / CI 注入的版本）
     # Docker 默认 /dev/shm 只有 64MB，Chromium 需要更大空间
     shm_size: "256m"
     healthcheck:

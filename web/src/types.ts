@@ -38,11 +38,26 @@ export interface SchedulerInfo {
   busy: boolean;
 }
 
+export interface NotifySettingsInfo {
+  enabled: boolean;
+  corpid: string;
+  agent_id: number | null;
+  touser: string;
+  base_url: string;
+  has_secret: boolean;
+  configured: boolean;
+  max_qr_pushes: number;
+  min_interval: number;
+  active: boolean;
+  pushes: number;
+}
+
 export interface SettingsInfo {
   ip_check_interval: number;
   keepalive_interval: number;
   auto_update: boolean;
   trusted_ip_limit: number;
+  notify: NotifySettingsInfo;
 }
 
 export interface AppsSummary {
@@ -100,4 +115,15 @@ export interface IpCheckResult {
 
 export interface UpdateAllResult extends IpCheckResult {
   session_expired?: boolean;
+}
+
+export interface VersionInfo {
+  current: string;
+  latest: string;
+  has_update: boolean;
+  release_url: string;
+  published_at: string;
+  release_notes: string;
+  checked_at: number;
+  error: string;
 }

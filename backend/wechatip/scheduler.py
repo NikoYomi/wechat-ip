@@ -7,6 +7,7 @@ import contextlib
 import logging
 import time
 from collections.abc import Callable
+from typing import Any
 from urllib.parse import urlparse
 
 from .config import Settings
@@ -57,6 +58,8 @@ class Scheduler:
         self._wake_keepalive = asyncio.Event()
         self.next_ip_check_at: float | None = None
         self.next_keepalive_at: float | None = None
+        # 会话失效（未登录/过期/更新时被重定向登录页）时的回调，由通知模块挂载
+        self.on_session_invalid: Callable[[], Any] | None = None
 
         self.ip_check_interval = settings.ip_check_interval
         self.keepalive_interval = settings.keepalive_interval
@@ -206,6 +209,16 @@ class Scheduler:
             raise BusyError("已有任务正在执行，请稍后再试")
         await self._run_lock.acquire()
 
+    async def _fire_session_invalid(self) -> None:
+        """通知已挂载的回调（登录失效通知）；回调异常不影响主流程。"""
+        hook = self.on_session_invalid
+        if hook is None:
+            return
+        try:
+            await hook()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("登录失效回调异常: %s", scrub_message(str(exc), 150))
+
     async def _detect_and_store(self) -> tuple[IpDetection | None, dict]:
         ts = self.now()
         failure_reason = ""
@@ -316,6 +329,7 @@ class Scheduler:
 
         if self.db.get_kv("session_status") == "expired":
             # 已确认登录失效：不必再启动浏览器，等用户重新扫码后自动恢复
+            await self._fire_session_invalid()
             return {
                 "ok": False,
                 "message": "登录已失效，请重新扫码登录",
@@ -333,6 +347,7 @@ class Scheduler:
                     self.db.add_event("warning", "update", msg, ts=ts)
             self.db.set_kv("last_update_at", ts)
             self.db.set_kv("last_update_ok", False)
+            await self._fire_session_invalid()
             return {"ok": False, "message": msg, "results": [], "session_expired": False}
 
         results: list[dict] = []
@@ -351,6 +366,7 @@ class Scheduler:
                     "error", "update", f"应用 {app.app_id} 更新失败：{abort_message}", ts=ts
                 )
                 results.append({"app_id": app.app_id, "ok": False, "message": abort_message})
+                await self._fire_session_invalid()
                 break
             except Exception as exc:  # noqa: BLE001 - 单个应用的意外错误不拖垮整轮
                 res = UpdateResult(False, "更新异常：" + scrub_message(str(exc), 200))
@@ -396,12 +412,16 @@ class Scheduler:
     async def run_keepalive(self) -> bool:
         if self._run_lock.locked():
             return False
+        result = False
         async with self._run_lock:
             try:
-                return await self.automation.keepalive()
+                result = await self.automation.keepalive()
             except Exception as exc:  # noqa: BLE001
                 logger.warning("会话保活异常: %s", scrub_message(str(exc), 150))
                 self.db.add_event(
                     "warning", "login", "会话保活异常：" + scrub_message(str(exc), 150), ts=self.now()
                 )
-                return False
+                result = False
+        if not result:
+            await self._fire_session_invalid()
+        return result

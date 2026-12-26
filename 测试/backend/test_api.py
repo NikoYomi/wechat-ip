@@ -81,11 +81,23 @@ class TestHealthAndStatus:
             assert data["login"]["state"] == "idle"
             assert data["login"]["ttl"] == 115
             assert data["apps_summary"] == {"total": 0, "enabled": 0, "ok": 0, "failed": 0}
-            assert data["settings"] == {
-                "ip_check_interval": 180,
-                "keepalive_interval": 300,
-                "auto_update": True,
-                "trusted_ip_limit": 3,
+            settings_payload = data["settings"]
+            assert settings_payload["ip_check_interval"] == 180
+            assert settings_payload["keepalive_interval"] == 300
+            assert settings_payload["auto_update"] is True
+            assert settings_payload["trusted_ip_limit"] == 3
+            assert settings_payload["notify"] == {
+                "enabled": False,
+                "corpid": "",
+                "agent_id": None,
+                "touser": "@all",
+                "base_url": "",
+                "has_secret": False,
+                "configured": False,
+                "max_qr_pushes": 5,
+                "min_interval": 30,
+                "active": False,
+                "pushes": 0,
             }
             assert data["scheduler"]["running"] is False
             assert isinstance(data["server_time"], float)

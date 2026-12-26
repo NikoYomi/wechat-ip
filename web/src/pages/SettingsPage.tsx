@@ -1,10 +1,23 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
-import { api, errorMessage } from "../api";
+import { api, errorMessage, type NotifyTestResult, type SettingsPatch } from "../api";
 import { useToast } from "../components/Toast";
-import { Button, Card, PageHeader, Toggle } from "../components/ui";
-import { IconClock, IconRefresh, IconShieldCheck } from "../icons";
-import type { StatusResponse } from "../types";
+import { Button, Card, PageHeader, StatusPill, Toggle, type Tone } from "../components/ui";
+import { formatDateTime } from "../format";
+import {
+  IconAlertTriangle,
+  IconArrowUp,
+  IconBell,
+  IconCheckCircle,
+  IconClock,
+  IconEye,
+  IconEyeOff,
+  IconInfo,
+  IconRefresh,
+  IconSend,
+  IconShieldCheck,
+} from "../icons";
+import type { NotifySettingsInfo, StatusResponse, VersionInfo } from "../types";
 
 const IP_OPTIONS: Array<{ value: number; label: string }> = [
   { value: 60, label: "每 1 分钟" },
@@ -31,19 +44,79 @@ function withCurrent(
   );
 }
 
+interface NotifyFormState {
+  enabled: boolean;
+  corpid: string;
+  agentId: string;
+  secret: string;
+  touser: string;
+  baseUrl: string;
+}
+
+function notifyFormFrom(notify: NotifySettingsInfo): NotifyFormState {
+  return {
+    enabled: notify.enabled,
+    corpid: notify.corpid,
+    agentId: notify.agent_id != null ? String(notify.agent_id) : "",
+    secret: "",
+    touser: notify.touser,
+    baseUrl: notify.base_url,
+  };
+}
+
+function notifyStatusMeta(notify: NotifySettingsInfo): {
+  label: string;
+  tone: Tone;
+  icon: ReactNode;
+} {
+  if (notify.active) {
+    return {
+      label: `推送登录二维码中（${notify.pushes}/${notify.max_qr_pushes}）`,
+      tone: "info",
+      icon: <IconSend className="h-3.5 w-3.5" />,
+    };
+  }
+  if (notify.enabled && notify.configured) {
+    return { label: "已启用", tone: "ok", icon: <IconCheckCircle className="h-3.5 w-3.5" /> };
+  }
+  if (notify.enabled && !notify.configured) {
+    return {
+      label: "配置不完整",
+      tone: "warn",
+      icon: <IconAlertTriangle className="h-3.5 w-3.5" />,
+    };
+  }
+  if (notify.configured) {
+    return { label: "已配置，未启用", tone: "neutral", icon: <IconInfo className="h-3.5 w-3.5" /> };
+  }
+  return { label: "未配置", tone: "neutral", icon: <IconInfo className="h-3.5 w-3.5" /> };
+}
+
 export function SettingsPage({
   status,
   onChanged,
+  versionInfo,
+  versionLoading,
+  onCheckVersion,
 }: {
   status: StatusResponse;
   onChanged: () => Promise<void>;
+  versionInfo: VersionInfo | null;
+  versionLoading: boolean;
+  onCheckVersion: (force?: boolean) => Promise<void>;
 }) {
   const pushToast = useToast();
   const settings = status.settings;
+  const notify = settings.notify;
+
   const [ipInterval, setIpInterval] = useState(settings.ip_check_interval);
   const [keepaliveInterval, setKeepaliveInterval] = useState(settings.keepalive_interval);
   const [autoUpdate, setAutoUpdate] = useState(settings.auto_update);
+  const [notifyForm, setNotifyForm] = useState<NotifyFormState>(() => notifyFormFrom(notify));
+  const [showSecret, setShowSecret] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<NotifyTestResult | null>(null);
 
   useEffect(() => {
     setIpInterval(settings.ip_check_interval);
@@ -51,20 +124,58 @@ export function SettingsPage({
     setAutoUpdate(settings.auto_update);
   }, [settings.ip_check_interval, settings.keepalive_interval, settings.auto_update]);
 
-  const dirty =
+  useEffect(() => {
+    // 保存/刷新后以服务端已保存的通知配置为准；Secret 输入框始终清空（不回显）
+    setNotifyForm(notifyFormFrom(notify));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [notify.enabled, notify.corpid, notify.agent_id, notify.touser, notify.base_url]);
+
+  const intervalDirty =
     ipInterval !== settings.ip_check_interval ||
     keepaliveInterval !== settings.keepalive_interval ||
     autoUpdate !== settings.auto_update;
 
+  const savedAgentId = notify.agent_id != null ? String(notify.agent_id) : "";
+  const notifyDirty =
+    notifyForm.enabled !== notify.enabled ||
+    notifyForm.corpid.trim() !== notify.corpid ||
+    notifyForm.agentId.trim() !== savedAgentId ||
+    notifyForm.touser.trim() !== notify.touser ||
+    notifyForm.baseUrl.trim().replace(/\/+$/, "") !== notify.base_url ||
+    notifyForm.secret.trim() !== "";
+
+  const dirty = intervalDirty || notifyDirty;
+
+  const updateNotifyForm = (patch: Partial<NotifyFormState>) => {
+    setNotifyForm((prev) => ({ ...prev, ...patch }));
+    setTestResult(null);
+  };
+
   const handleSave = async () => {
     setSaving(true);
     try {
-      await api.updateSettings({
-        ip_check_interval: ipInterval,
-        keepalive_interval: keepaliveInterval,
-        auto_update: autoUpdate,
-      });
-      pushToast("success", "设置已保存，新的定时间隔已生效");
+      const payload: SettingsPatch = {};
+      if (intervalDirty) {
+        payload.ip_check_interval = ipInterval;
+        payload.keepalive_interval = keepaliveInterval;
+        payload.auto_update = autoUpdate;
+      }
+      if (notifyDirty) {
+        payload.notify = {
+          enabled: notifyForm.enabled,
+          corpid: notifyForm.corpid.trim(),
+          agent_id: notifyForm.agentId.trim(),
+          touser: notifyForm.touser.trim(),
+          base_url: notifyForm.baseUrl.trim(),
+        };
+        const secret = notifyForm.secret.trim();
+        if (secret) payload.notify.secret = secret;
+      }
+      await api.updateSettings(payload);
+      setNotifyForm((prev) => ({ ...prev, secret: "" }));
+      setShowSecret(false);
+      setTestResult(null);
+      pushToast("success", "设置已保存，新配置已生效");
       await onChanged();
     } catch (err) {
       pushToast("error", errorMessage(err));
@@ -73,14 +184,38 @@ export function SettingsPage({
     }
   };
 
+  const handleTestNotify = async () => {
+    if (notifyDirty) {
+      pushToast("info", "请先保存通知设置，再发送测试消息");
+      return;
+    }
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const result = await api.testNotify();
+      setTestResult(result);
+      pushToast(result.ok ? "success" : "error", result.ok ? "测试消息已发送" : result.message);
+      await onChanged();
+    } catch (err) {
+      const message = errorMessage(err);
+      setTestResult({ ok: false, message });
+      pushToast("error", message);
+    } finally {
+      setTesting(false);
+    }
+  };
+
   const selectClass =
     "focus-ring h-11 w-full cursor-pointer rounded-xl border border-line bg-surface-raised px-3 pr-8 text-sm text-ink";
+  const inputClass =
+    "focus-ring h-11 w-full rounded-xl border border-line bg-surface-raised px-3.5 text-sm text-ink placeholder:text-ink-faint";
+  const notifyBadge = notifyStatusMeta(notify);
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="设置"
-        description="调整 IP 检测与 Cookie 保活的定时间隔，修改后立即生效并持久化保存"
+        description="调整 IP 检测、Cookie 保活与企业微信通知，修改后立即生效并持久化保存"
       />
 
       <Card className="p-5 sm:p-6">
@@ -168,6 +303,188 @@ export function SettingsPage({
         </div>
       </Card>
 
+      <Card className="p-5 sm:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight text-ink">
+              <IconBell className="h-4 w-4 text-ink-muted" />
+              企业微信通知
+            </h2>
+            <p className="mt-1 max-w-2xl text-xs text-ink-muted">
+              检测到未登录或 Cookie 失效时，自动通过企业微信自建应用消息把登录二维码推送给你，直接在微信里扫码即可重新登录，无需自己打开网页。
+            </p>
+          </div>
+          <StatusPill tone={notifyBadge.tone} icon={notifyBadge.icon}>
+            {notifyBadge.label}
+          </StatusPill>
+        </div>
+
+        <div className="mt-5 grid gap-4 sm:grid-cols-2">
+          <div className="space-y-1.5">
+            <label htmlFor="notify-corpid" className="block text-sm font-medium text-ink">
+              企业ID（corpid）
+            </label>
+            <input
+              id="notify-corpid"
+              name="corpid"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="wwxxxxxxxxxxxxxxxx"
+              value={notifyForm.corpid}
+              onChange={(event) => updateNotifyForm({ corpid: event.target.value })}
+              className={inputClass}
+            />
+            <p className="text-xs text-ink-muted">企业微信管理后台「我的企业」页面底部可查看。</p>
+          </div>
+          <div className="space-y-1.5">
+            <label htmlFor="notify-agent-id" className="block text-sm font-medium text-ink">
+              应用 AgentId
+            </label>
+            <input
+              id="notify-agent-id"
+              name="agent_id"
+              type="text"
+              inputMode="numeric"
+              autoComplete="off"
+              placeholder="1000002"
+              value={notifyForm.agentId}
+              onChange={(event) => updateNotifyForm({ agentId: event.target.value })}
+              className={inputClass}
+            />
+            <p className="text-xs text-ink-muted">用于发送通知的企业微信自建应用 ID。</p>
+          </div>
+          <div className="space-y-1.5">
+            <label htmlFor="notify-secret" className="block text-sm font-medium text-ink">
+              应用 Secret
+            </label>
+            <div className="relative">
+              <input
+                id="notify-secret"
+                name="secret"
+                type={showSecret ? "text" : "password"}
+                autoComplete="new-password"
+                spellCheck={false}
+                placeholder={notify.has_secret ? "已配置，留空保持不变" : "请输入应用 Secret"}
+                value={notifyForm.secret}
+                onChange={(event) => updateNotifyForm({ secret: event.target.value })}
+                aria-describedby="notify-secret-help"
+                className={`${inputClass} pr-12`}
+              />
+              <button
+                type="button"
+                onClick={() => setShowSecret((prev) => !prev)}
+                aria-label={showSecret ? "隐藏 Secret" : "显示 Secret"}
+                aria-pressed={showSecret}
+                className="focus-ring absolute right-1 top-1/2 inline-flex h-9 w-9 -translate-y-1/2 cursor-pointer items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-ink/5 hover:text-ink"
+              >
+                {showSecret ? <IconEyeOff className="h-4 w-4" /> : <IconEye className="h-4 w-4" />}
+              </button>
+            </div>
+            <p id="notify-secret-help" className="text-xs text-ink-muted">
+              Secret 只写不读：保存后不会在任何页面或接口回显，留空表示保持原有 Secret 不变。
+            </p>
+          </div>
+          <div className="space-y-1.5">
+            <label htmlFor="notify-touser" className="block text-sm font-medium text-ink">
+              接收人（touser）
+            </label>
+            <input
+              id="notify-touser"
+              name="touser"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="@all 或 zhangsan|lisi"
+              value={notifyForm.touser}
+              onChange={(event) => updateNotifyForm({ touser: event.target.value })}
+              aria-describedby="notify-touser-help"
+              className={inputClass}
+            />
+            <p id="notify-touser-help" className="text-xs text-ink-muted">
+              多个成员用 | 分隔；@all 表示应用可见范围内的全部成员。
+            </p>
+          </div>
+          <div className="space-y-1.5 sm:col-span-2">
+            <label htmlFor="notify-base-url" className="block text-sm font-medium text-ink">
+              站点地址（可选）
+            </label>
+            <input
+              id="notify-base-url"
+              name="base_url"
+              type="url"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder={`留空自动使用当前访问地址（${window.location.origin}）`}
+              value={notifyForm.baseUrl}
+              onChange={(event) => updateNotifyForm({ baseUrl: event.target.value })}
+              aria-describedby="notify-base-url-help"
+              className={inputClass}
+            />
+            <p id="notify-base-url-help" className="text-xs text-ink-muted">
+              用于通知消息里的链接（自动追加 ?login=1 打开登录弹窗）；留空则使用最近一次访问本页面的地址。
+            </p>
+          </div>
+        </div>
+
+        <div className="mt-5 flex items-start justify-between gap-4 rounded-2xl border border-line bg-surface-raised p-4">
+          <div className="space-y-0.5">
+            <p className="text-sm font-medium text-ink">启用企业微信通知</p>
+            <p className="text-xs text-ink-muted">
+              关闭后不会推送任何消息；主动点击「退出登录」后也不会自动触发推送，直到下次登录成功。
+            </p>
+          </div>
+          <Toggle
+            checked={notifyForm.enabled}
+            onChange={(next) => updateNotifyForm({ enabled: next })}
+            label="启用企业微信通知"
+            disabled={saving}
+          />
+        </div>
+
+        <div className="mt-5 flex flex-wrap items-center gap-3">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void handleTestNotify()}
+            loading={testing}
+            disabled={saving || testing}
+            icon={<IconSend className="h-4 w-4" />}
+          >
+            发送测试消息
+          </Button>
+          <span className="text-xs text-ink-muted">
+            {notifyDirty
+              ? "通知设置有未保存的修改，保存后才能发送测试消息"
+              : "使用已保存的配置向接收人发送一条测试消息"}
+          </span>
+        </div>
+        {testResult ? (
+          <div
+            role={testResult.ok ? "status" : "alert"}
+            className={`mt-3 flex items-start gap-2 rounded-xl border px-3 py-2 text-sm ${
+              testResult.ok
+                ? "border-ok/30 bg-ok/10 text-ok"
+                : "border-danger/35 bg-danger/10 text-danger"
+            }`}
+          >
+            {testResult.ok ? (
+              <IconCheckCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            ) : (
+              <IconAlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            )}
+            <span className="[overflow-wrap:anywhere]">
+              {testResult.ok ? "测试消息已发送，请在企业微信中查看。" : testResult.message}
+            </span>
+          </div>
+        ) : null}
+
+        <p className="mt-4 text-xs leading-relaxed text-ink-faint">
+          登录二维码过期（约 115 秒）后会自动重新生成并再次推送，本次最多连续推送{" "}
+          {notify.max_qr_pushes} 次（最小间隔 {notify.min_interval} 秒）；扫码后如提示短信验证，验证码需在网页上输入（会再推送一条提醒）。
+        </p>
+      </Card>
+
       <div className="flex flex-wrap items-center gap-3">
         <Button
           variant={dirty ? "primary" : "secondary"}
@@ -182,6 +499,101 @@ export function SettingsPage({
           {dirty ? "有未保存的修改" : "当前设置已生效"}
         </span>
       </div>
+
+      <Card className="p-5 sm:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight text-ink">
+              <IconInfo className="h-4 w-4 text-ink-muted" />
+              关于与版本
+            </h2>
+            <p className="mt-1 text-xs text-ink-muted">
+              WeChatIP · 企业微信可信 IP 自动维护工具 · MIT License
+            </p>
+          </div>
+          <StatusPill tone="neutral">v{versionInfo?.current || "…"}</StatusPill>
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center gap-3">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void onCheckVersion(true)}
+            loading={versionLoading}
+            disabled={versionLoading}
+            icon={<IconRefresh className="h-4 w-4" />}
+          >
+            检查更新
+          </Button>
+          <a
+            href="https://github.com/NikoYomi/wechat-ip"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="focus-ring inline-flex h-9 items-center rounded-lg px-2 text-xs text-ink-muted underline-offset-2 transition-colors hover:text-ink hover:underline"
+          >
+            项目主页
+          </a>
+          <a
+            href="https://github.com/NikoYomi/wechat-ip/releases"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="focus-ring inline-flex h-9 items-center rounded-lg px-2 text-xs text-ink-muted underline-offset-2 transition-colors hover:text-ink hover:underline"
+          >
+            Releases
+          </a>
+        </div>
+
+        <div className="mt-3" role="status" aria-live="polite">
+          {versionInfo?.error ? (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-xl border border-danger/35 bg-danger/10 px-3 py-2 text-sm text-danger"
+            >
+              <IconAlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span className="[overflow-wrap:anywhere]">
+                检查更新失败：{versionInfo.error}（可点击「检查更新」重试）
+              </span>
+            </div>
+          ) : versionInfo?.latest ? (
+            versionInfo.has_update ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/30 bg-accent/10 px-3 py-2 text-sm">
+                <span className="flex items-center gap-2 font-medium text-ink">
+                  <IconArrowUp className="h-4 w-4 text-accent" />
+                  发现新版本 v{versionInfo.latest}（当前 v{versionInfo.current}）
+                  {versionInfo.published_at ? (
+                    <span className="text-xs font-normal text-ink-muted">
+                      · 发布于 {versionInfo.published_at.slice(0, 10)}
+                    </span>
+                  ) : null}
+                </span>
+                <a
+                  href={
+                    versionInfo.release_url ||
+                    "https://github.com/NikoYomi/wechat-ip/releases"
+                  }
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="focus-ring inline-flex h-9 items-center rounded-xl bg-accent px-3 text-xs font-medium text-accent-ink transition-colors hover:bg-accent/90"
+                >
+                  查看 Release
+                </a>
+              </div>
+            ) : (
+              <p className="flex items-center gap-2 text-sm text-ink-muted">
+                <IconCheckCircle className="h-4 w-4 text-ok" />
+                已是最新版本
+                <span className="text-xs text-ink-faint">
+                  （检查时间：{formatDateTime(versionInfo.checked_at)}）
+                </span>
+              </p>
+            )
+          ) : (
+            <p className="text-sm text-ink-muted">
+              {versionLoading ? "正在检查更新…" : "尚未检查更新"}
+            </p>
+          )}
+        </div>
+      </Card>
 
       <div className="rounded-2xl border border-line bg-surface/60 p-4 text-xs leading-relaxed text-ink-muted">
         <p className="font-medium text-ink">部署提示</p>

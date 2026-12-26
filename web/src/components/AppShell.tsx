@@ -60,6 +60,7 @@ export function AppShell({
   sessionStatus,
   theme,
   onToggleTheme,
+  version,
   children,
 }: {
   tab: TabId;
@@ -67,6 +68,7 @@ export function AppShell({
   sessionStatus: SessionStatus;
   theme: "dark" | "light";
   onToggleTheme: () => void;
+  version?: string | null;
   children: ReactNode;
 }) {
   return (
@@ -122,7 +124,9 @@ export function AppShell({
             )}
             <span>{theme === "dark" ? "切换为亮色主题" : "切换为暗色主题"}</span>
           </button>
-          <p className="px-3 text-[11px] text-ink-faint">v0.1.0 · 会话仅保存在本机</p>
+          <p className="px-3 text-[11px] text-ink-faint">
+            v{version ?? "…"} · 会话仅保存在本机
+          </p>
         </div>
       </aside>
 
@@ -182,8 +186,10 @@ export function AppShell({
 
 export function SessionExpiredBanner({
   onLogin,
+  notifyEnabled = false,
 }: {
   onLogin: () => void;
+  notifyEnabled?: boolean;
 }) {
   return (
     <div
@@ -195,7 +201,9 @@ export function SessionExpiredBanner({
         <div>
           <p className="text-sm font-semibold text-ink">登录已失效，请重新扫码</p>
           <p className="text-sm text-ink-muted">
-            企业微信会话已过期，可信 IP 暂时无法自动更新。重新扫码后会自动恢复。
+            {notifyEnabled
+              ? "企业微信会话已过期，已通过企业微信应用消息推送登录二维码，请直接在企业微信中扫码；也可以点击右侧按钮重新扫码。"
+              : "企业微信会话已过期，可信 IP 暂时无法自动更新。重新扫码后会自动恢复。"}
           </p>
         </div>
       </div>

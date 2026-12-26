@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { api } from "./api";
-import type { StatusResponse } from "./types";
+import type { StatusResponse, VersionInfo } from "./types";
 
 /** 轮询 /api/status；页面不可见时暂停，返回时立即刷新。 */
 export function useStatus(pollMs: number) {
@@ -63,6 +63,56 @@ export function useServerNow(status: StatusResponse | null, intervalMs = 500): n
     return () => window.clearInterval(id);
   }, [intervalMs]);
   return (nowMs + offsetRef.current) / 1000;
+}
+
+/** 版本信息：挂载时自动检查一次（非强制，后端有 5 分钟缓存）；失败保持静默，不打扰正常使用。 */
+export function useVersionInfo() {
+  const [info, setInfo] = useState<VersionInfo | null>(null);
+  const [loading, setLoading] = useState(false);
+  const inFlight = useRef(false);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const check = useCallback(async (force = false) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setLoading(true);
+    try {
+      const next = await api.version(force);
+      if (mounted.current) setInfo(next);
+    } catch (err) {
+      // 网络/接口异常不打扰使用，仅在设置页给出可重试的错误
+      if (mounted.current) {
+        setInfo((prev) =>
+          prev ?? {
+            current: "",
+            latest: "",
+            has_update: false,
+            release_url: "",
+            published_at: "",
+            release_notes: "",
+            checked_at: Math.floor(Date.now() / 1000),
+            error: err instanceof Error ? err.message : "检查更新失败",
+          },
+        );
+      }
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void check(false);
+  }, [check]);
+
+  return { info, loading, check };
 }
 
 /** 记住用户选择的主题（dark 为默认）。 */

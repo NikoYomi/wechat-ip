@@ -10,6 +10,7 @@ import {
   IconAlertTriangle,
   IconApps,
   IconArrowRight,
+  IconBell,
   IconCheckCircle,
   IconClock,
   IconGlobe,
@@ -18,6 +19,7 @@ import {
   IconLogOut,
   IconQrCode,
   IconRefresh,
+  IconSend,
   IconShieldCheck,
   IconXCircle,
 } from "../icons";
@@ -82,6 +84,19 @@ function ipSyncMeta(ip: IpInfo): BadgeMeta {
   return { label: "尚未同步", tone: "neutral", icon: <IconClock className={SMALL} /> };
 }
 
+function notifyMeta(notify: StatusResponse["settings"]["notify"]): BadgeMeta {
+  if (notify.enabled && notify.configured) {
+    return { label: "已启用", tone: "ok", icon: <IconCheckCircle className={SMALL} /> };
+  }
+  if (notify.enabled && !notify.configured) {
+    return { label: "配置不完整", tone: "warn", icon: <IconAlertTriangle className={SMALL} /> };
+  }
+  if (notify.configured) {
+    return { label: "已关闭", tone: "neutral", icon: <IconInfo className={SMALL} /> };
+  }
+  return { label: "未配置", tone: "neutral", icon: <IconInfo className={SMALL} /> };
+}
+
 function MetaItem({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="rounded-xl border border-line bg-surface-raised px-3 py-2.5">
@@ -121,6 +136,8 @@ export function Dashboard({
   const ips = splitIps(ip.current);
   const syncMeta = ipSyncMeta(ip);
   const sessMeta = sessionMeta(session.status);
+  const notify = status.settings.notify;
+  const notifyBadge = notifyMeta(notify);
   const running = scheduler.running;
 
   const nextCheckText =
@@ -171,7 +188,12 @@ export function Dashboard({
         }
       />
 
-      {session.status === "expired" ? <SessionExpiredBanner onLogin={onOpenLogin} /> : null}
+      {session.status === "expired" ? (
+        <SessionExpiredBanner
+          onLogin={onOpenLogin}
+          notifyEnabled={status.settings.notify.enabled && status.settings.notify.configured}
+        />
+      ) : null}
 
       <div className="grid gap-4 lg:grid-cols-3">
         {/* 当前公网 IP */}
@@ -309,6 +331,22 @@ export function Dashboard({
               {session.status === "unknown" && "等待首次心跳"}
               {session.status === "none" && "登录后开始心跳"}
             </span>
+          </div>
+
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface-raised px-3 py-2">
+            <span className="flex items-center gap-1.5 text-xs text-ink-muted">
+              <IconBell className="h-3.5 w-3.5" />
+              企业微信通知
+            </span>
+            {notify.active ? (
+              <StatusPill tone="info" icon={<IconSend className={SMALL} />}>
+                正在推送登录二维码（{notify.pushes}/{notify.max_qr_pushes}）
+              </StatusPill>
+            ) : (
+              <StatusPill tone={notifyBadge.tone} icon={notifyBadge.icon}>
+                {notifyBadge.label}
+              </StatusPill>
+            )}
           </div>
 
           <div className="mt-auto space-y-2 pt-5">

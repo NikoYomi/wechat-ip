@@ -1,17 +1,19 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 
 import { api, errorMessage } from "./api";
 import { AppShell, SessionExpiredBanner, type TabId } from "./components/AppShell";
 import { LoginModal } from "./components/LoginModal";
 import { useToast } from "./components/Toast";
+import { UpdateNotice } from "./components/UpdateNotice";
 import { Button, Spinner } from "./components/ui";
-import { useServerNow, useStatus, useTheme } from "./hooks";
+import { useServerNow, useStatus, useTheme, useVersionInfo } from "./hooks";
 import { IconShieldCheck } from "./icons";
 import { AppsPage } from "./pages/AppsPage";
 import { Dashboard } from "./pages/Dashboard";
 import { EventsPage } from "./pages/EventsPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import type { AppRecord, EventRecord } from "./types";
+import { ignoreVersion, shouldShowUpdateNotice, snoozeVersion } from "./version";
 
 const TABS: TabId[] = ["dashboard", "apps", "events", "settings"];
 
@@ -25,8 +27,25 @@ export default function App() {
   const { theme, toggleTheme } = useTheme();
   const [tab, setTab] = useState<TabId>(() => tabFromHash() ?? "dashboard");
   const [loginOpen, setLoginOpen] = useState(false);
+  const autoLoginHandled = useRef(false);
   const { status, error: statusError, refresh } = useStatus(loginOpen ? 1500 : 4000);
   const nowSec = useServerNow(status);
+  const { info: versionInfo, loading: versionLoading, check: checkVersion } = useVersionInfo();
+  const [, bumpVersionNotice] = useReducer((n: number) => n + 1, 0);
+
+  // 通知消息里的链接带 ?login=1：进入页面自动打开登录弹窗（可能复用在途的登录流程）
+  useEffect(() => {
+    if (autoLoginHandled.current) return;
+    autoLoginHandled.current = true;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("login") === "1") {
+      setLoginOpen(true);
+      params.delete("login");
+      const query = params.toString();
+      const nextUrl = `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`;
+      window.history.replaceState(null, "", nextUrl);
+    }
+  }, []);
 
   const [apps, setApps] = useState<AppRecord[] | null>(null);
   const [events, setEvents] = useState<EventRecord[] | null>(null);
@@ -108,6 +127,16 @@ export default function App() {
   const handleOpenLogin = useCallback(() => setLoginOpen(true), []);
   const handleCloseLogin = useCallback(() => setLoginOpen(false), []);
 
+  const handleIgnoreVersion = useCallback(() => {
+    if (versionInfo?.latest) ignoreVersion(versionInfo.latest);
+    bumpVersionNotice();
+  }, [versionInfo]);
+
+  const handleSnoozeVersion = useCallback(() => {
+    if (versionInfo?.latest) snoozeVersion(versionInfo.latest);
+    bumpVersionNotice();
+  }, [versionInfo]);
+
   const handleLoginSuccess = useCallback(() => {
     pushToast("success", "登录成功，会话已保存并开始保活");
     void onChanged();
@@ -183,6 +212,8 @@ export default function App() {
     );
   }
 
+  const showUpdateNotice = shouldShowUpdateNotice(versionInfo);
+
   return (
     <AppShell
       tab={tab}
@@ -190,7 +221,16 @@ export default function App() {
       sessionStatus={status.session.status}
       theme={theme}
       onToggleTheme={toggleTheme}
+      version={versionInfo?.current}
     >
+      {showUpdateNotice && versionInfo ? (
+        <UpdateNotice
+          info={versionInfo}
+          onIgnore={handleIgnoreVersion}
+          onSnooze={handleSnoozeVersion}
+        />
+      ) : null}
+
       {statusError ? (
         <div
           role="alert"
@@ -201,7 +241,10 @@ export default function App() {
       ) : null}
 
       {status.session.status === "expired" && tab !== "dashboard" ? (
-        <SessionExpiredBanner onLogin={handleOpenLogin} />
+        <SessionExpiredBanner
+          onLogin={handleOpenLogin}
+          notifyEnabled={status.settings.notify.enabled && status.settings.notify.configured}
+        />
       ) : null}
 
       {tab === "dashboard" ? (
@@ -228,7 +271,15 @@ export default function App() {
           onRefresh={() => void handleRefreshEvents()}
         />
       ) : null}
-      {tab === "settings" ? <SettingsPage status={status} onChanged={onChanged} /> : null}
+      {tab === "settings" ? (
+        <SettingsPage
+          status={status}
+          onChanged={onChanged}
+          versionInfo={versionInfo}
+          versionLoading={versionLoading}
+          onCheckVersion={checkVersion}
+        />
+      ) : null}
 
       <LoginModal
         open={loginOpen}

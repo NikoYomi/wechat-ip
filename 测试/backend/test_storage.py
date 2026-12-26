@@ -67,6 +67,52 @@ class TestSettings:
         for raw, expected in [("1", True), ("true", True), ("yes", True), ("0", False), ("false", False), ("no", False)]:
             assert Settings.from_env({"WECHATIP_AUTO_UPDATE": raw}).auto_update is expected
 
+    def test_notify_env_defaults(self):
+        settings = Settings.from_env({})
+        assert settings.wecom_api_origin == "https://qyapi.weixin.qq.com"
+        assert settings.notify_enabled is False
+        assert settings.notify_corpid == ""
+        assert settings.notify_agent_id == 0
+        assert settings.notify_secret == ""
+        assert settings.notify_touser == "@all"
+        assert settings.notify_base_url == ""
+        assert settings.notify_max_qr_pushes == 5
+        assert settings.notify_min_interval == 30
+
+    def test_notify_env_overrides(self):
+        settings = Settings.from_env(
+            {
+                "WECHATIP_WECOM_API_ORIGIN": "http://127.0.0.1:8898/",
+                "WECHATIP_NOTIFY_ENABLED": "1",
+                "WECHATIP_NOTIFY_CORPID": "ww1234567890",
+                "WECHATIP_NOTIFY_AGENT_ID": "1000002",
+                "WECHATIP_NOTIFY_SECRET": "fake-secret-value",
+                "WECHATIP_NOTIFY_TOUSER": "zhangsan|lisi",
+                "WECHATIP_NOTIFY_BASE_URL": "http://192.0.2.10:8723/",
+                "WECHATIP_NOTIFY_MAX_PUSHES": "3",
+                "WECHATIP_NOTIFY_MIN_INTERVAL": "15",
+            }
+        )
+        assert settings.wecom_api_origin == "http://127.0.0.1:8898"
+        assert settings.notify_enabled is True
+        assert settings.notify_corpid == "ww1234567890"
+        assert settings.notify_agent_id == 1000002
+        assert settings.notify_secret == "fake-secret-value"
+        assert settings.notify_touser == "zhangsan|lisi"
+        assert settings.notify_base_url == "http://192.0.2.10:8723"
+        assert settings.notify_max_qr_pushes == 3
+        assert settings.notify_min_interval == 15
+
+    def test_notify_env_invalid_values_raise(self):
+        with pytest.raises(ValueError):
+            Settings.from_env({"WECHATIP_NOTIFY_MAX_PUSHES": "0"})
+        with pytest.raises(ValueError):
+            Settings.from_env({"WECHATIP_NOTIFY_MAX_PUSHES": "100"})
+        with pytest.raises(ValueError):
+            Settings.from_env({"WECHATIP_NOTIFY_MIN_INTERVAL": "-1"})
+        with pytest.raises(ValueError):
+            Settings.from_env({"WECHATIP_NOTIFY_AGENT_ID": "-5"})
+
 
 def make_db(tmp_path) -> Database:
     return Database(tmp_path / "test.db")

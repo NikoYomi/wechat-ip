@@ -43,12 +43,20 @@ def find_browser() -> str | None:
 
 
 @asynccontextmanager
-async def demo_server(scene: str, port: int, session: str = "valid"):
+async def demo_server(
+    scene: str,
+    port: int,
+    session: str = "valid",
+    notify: bool = False,
+    update: bool = False,
+):
     env = {
         **os.environ,
         "DEMO_SCENE": scene,
         "DEMO_PORT": str(port),
         "DEMO_SESSION": session,
+        "DEMO_NOTIFY": "1" if notify else "0",
+        "DEMO_UPDATE": "1" if update else "0",
     }
     proc = subprocess.Popen(
         [sys.executable, str(SCRIPTS / "demo_server.py")],
@@ -215,21 +223,81 @@ async def run_main_flow(browser, origin: str) -> None:
     assert labels and all(label == "级别：警告" for label in labels), labels
     await page.get_by_role("button", name="全部", exact=True).click()
 
-    # 设置：调整 IP 检测间隔并保存
+    # 设置：调整 IP 检测间隔 + 配置企业微信通知（Secret 只写不读）+ 发送测试消息
     await page.locator("aside").get_by_role("button", name="设置").click()
     await page.get_by_role("heading", name="设置").wait_for()
+    # 关于与版本：mock GitHub 返回 v0.1.0 = 当前版本
+    await page.get_by_text("已是最新版本").first.wait_for(timeout=10000)
+    await page.get_by_text("v0.1.0 · 会话仅保存在本机").wait_for()
     await settle(page)
     await shot(page, "05-settings.png")
     await page.get_by_label("IP 检测间隔").select_option("300")
+
+    notify_secret = "demo-secret-value-123"
+    await page.get_by_label("企业ID（corpid）").fill("wwdemocorp")
+    await page.get_by_label("应用 AgentId").fill("1000002")
+    await page.get_by_label("应用 Secret").fill(notify_secret)
+    await page.get_by_label("接收人（touser）").fill("@all")
+    await page.get_by_label("站点地址（可选）").fill("http://192.0.2.99:8723")
+    await page.get_by_role("switch", name="启用企业微信通知").click()
+
+    # Secret 输入框可切换显示/隐藏
+    secret_input = page.locator("#notify-secret")
+    assert await secret_input.get_attribute("type") == "password"
+    await page.get_by_role("button", name="显示 Secret").click()
+    assert await secret_input.get_attribute("type") == "text"
+    await page.get_by_role("button", name="隐藏 Secret").click()
+    assert await secret_input.get_attribute("type") == "password"
+
+    # 有未保存修改时点测试发送 → 提示先保存，不发送
+    await page.get_by_role("button", name="发送测试消息").click()
+    await page.get_by_text("请先保存通知设置，再发送测试消息").first.wait_for()
+
     await page.get_by_role("button", name="保存设置").click()
     await page.get_by_text("设置已保存").wait_for()
     await wait_until(
         lambda: page.get_by_role("button", name="保存设置").is_disabled(),
         message="保存设置按钮已禁用",
     )
+    # 保存后 Secret 输入框清空并显示「已配置，留空保持不变」，页面与接口都不回显明文
+    await wait_until(
+        lambda: secret_input.evaluate(
+            "el => el.placeholder === '已配置，留空保持不变' && el.value === ''"
+        ),
+        message="Secret 输入框已清空并提示已配置",
+    )
+    assert notify_secret not in await page.content(), "页面上出现了 Secret 明文"
+
     async with httpx.AsyncClient(base_url=origin) as client:
-        settings = (await client.get("/api/settings")).json()
+        settings_res = await client.get("/api/settings")
+        settings = settings_res.json()
+        assert notify_secret not in settings_res.text, "设置接口回显了 Secret"
+        events_text = (await client.get("/api/events?limit=50")).text
+        assert notify_secret not in events_text, "事件日志泄漏了 Secret"
     assert settings["ip_check_interval"] == 300, settings
+    notify_info = settings["notify"]
+    assert notify_info["enabled"] is True and notify_info["configured"] is True
+    assert notify_info["has_secret"] is True
+    assert notify_info["corpid"] == "wwdemocorp"
+    assert notify_info["agent_id"] == 1000002
+    assert notify_info["base_url"] == "http://192.0.2.99:8723"
+    assert "secret" not in notify_info
+
+    # 发送测试消息（走本地假企业微信 API）
+    await page.get_by_role("button", name="发送测试消息").click()
+    await page.get_by_text("测试消息已发送，请在企业微信中查看。").wait_for()
+    async with httpx.AsyncClient(base_url=origin) as client:
+        events_text = (await client.get("/api/events?limit=50")).text
+    assert "企业微信通知测试：测试消息已发送" in events_text
+    assert notify_secret not in events_text
+    await settle(page, 300)
+    await shot(page, "05b-settings-notify.png")
+
+    # 关于与版本：手动「检查更新」仍为最新
+    await page.get_by_role("button", name="检查更新").click()
+    await page.get_by_text("已是最新版本").first.wait_for()
+    await page.wait_for_timeout(300)
+    await shot(page, "05c-settings-about.png")
 
     # 总览：手动立即更新可信 IP
     await page.locator("aside").get_by_role("button", name="总览").click()
@@ -376,7 +444,7 @@ async def run_expired_scene(browser, origin: str) -> None:
 
 
 async def run_expired_session_scene(browser, origin: str) -> None:
-    print("场景：登录已过期告警")
+    print("场景：登录已过期告警（已启用企业微信通知 → 自动推送登录二维码）")
     ctx = await browser.new_context(viewport={"width": 1440, "height": 1000}, locale="zh-CN")
     page = await ctx.new_page()
     errors = attach_error_collectors(page)
@@ -385,6 +453,10 @@ async def run_expired_session_scene(browser, origin: str) -> None:
     await page.get_by_role("heading", name="总览").wait_for()
     banner = page.get_by_role("alert").filter(has_text="登录已失效，请重新扫码")
     await banner.wait_for()
+    # 启用通知时告警条说明二维码已通过企业微信推送
+    await page.get_by_text("已通过企业微信应用消息推送登录二维码").first.wait_for()
+    # 通知流程自动启动并推送二维码后，会话卡片显示推送进度
+    await page.get_by_text("正在推送登录二维码", exact=False).first.wait_for(timeout=10000)
     await settle(page, 500)
     await shot(page, "16-dashboard-session-expired.png")
 
@@ -392,14 +464,80 @@ async def run_expired_session_scene(browser, origin: str) -> None:
     await page.locator("aside").get_by_role("button", name="应用管理").click()
     await page.get_by_role("heading", name="应用管理").wait_for()
     await banner.wait_for()
-    # 从告警条直接打开登录弹窗
+    # 从告警条打开登录弹窗：应复用通知流程里正在进行的二维码，而不是重新生成
     await banner.get_by_role("button", name="重新扫码登录").click()
     await page.get_by_role("dialog").wait_for()
+    await page.get_by_alt_text(QR_ALT).wait_for()
     await page.get_by_role("button", name="关闭登录窗口").click()
     await page.get_by_role("dialog").wait_for(state="detached")
 
     assert not errors, f"过期告警场景出现浏览器错误：{errors}"
     await ctx.close()
+
+
+async def _no_update_banner(page) -> bool:
+    return await page.get_by_text("发现新版本 v9.9.9").count() == 0
+
+
+async def run_update_scene(browser, origin: str) -> None:
+    print("场景：发现新版本提示（前往 Release / 本次不再提醒 / 忽略此版本 / 关于页检查更新）")
+    ctx = await browser.new_context(viewport={"width": 1440, "height": 1000}, locale="zh-CN")
+    page = await ctx.new_page()
+    errors = attach_error_collectors(page)
+
+    await page.goto(origin + "/", wait_until="networkidle")
+    await page.get_by_role("heading", name="总览").wait_for()
+    await page.get_by_text("发现新版本 v9.9.9").first.wait_for(timeout=10000)
+    await page.get_by_text("v0.1.0").first.wait_for()
+    await settle(page, 500)
+    await shot(page, "17-update-banner.png")
+
+    # 设置 → 关于与版本：显示更新信息与 Release 链接
+    await page.locator("aside").get_by_role("button", name="设置").click()
+    await page.get_by_role("heading", name="设置").wait_for()
+    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.0）").wait_for()
+    release_link = page.get_by_role("link", name="查看 Release", exact=True)
+    assert (
+        await release_link.get_attribute("href")
+        == "https://github.com/NikoYomi/wechat-ip/releases/tag/v9.9.9"
+    )
+    await page.get_by_role("button", name="检查更新").click()
+    await page.wait_for_timeout(500)
+    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.0）").wait_for()
+    await settle(page, 200)
+    await shot(page, "18-settings-about-update.png")
+
+    # 回到总览：本次不再提醒（sessionStorage 生效，刷新后本次会话内仍不显示）
+    await page.locator("aside").get_by_role("button", name="总览").click()
+    await page.get_by_role("heading", name="总览").wait_for()
+    await page.get_by_role("button", name="本次不再提醒").click()
+    await wait_until(lambda: _no_update_banner(page), message="本次不再提醒后横幅消失")
+    await page.reload(wait_until="networkidle")
+    await page.get_by_role("heading", name="总览").wait_for()
+    await page.wait_for_timeout(900)
+    assert await page.get_by_text("发现新版本 v9.9.9").count() == 0
+    snoozed = await page.evaluate("() => sessionStorage.getItem('wechatip-update-snoozed')")
+    assert snoozed == "9.9.9", snoozed
+    assert not errors, f"更新提示场景出现浏览器错误：{errors}"
+    await ctx.close()
+
+    # 新浏览器上下文：忽略此版本（localStorage 持久生效，刷新后仍不显示）
+    ctx2 = await browser.new_context(viewport={"width": 1440, "height": 1000}, locale="zh-CN")
+    page2 = await ctx2.new_page()
+    errors2 = attach_error_collectors(page2)
+    await page2.goto(origin + "/", wait_until="networkidle")
+    await page2.get_by_role("heading", name="总览").wait_for()
+    await page2.get_by_text("发现新版本 v9.9.9").first.wait_for(timeout=10000)
+    await page2.get_by_role("button", name="忽略此版本").click()
+    await wait_until(lambda: _no_update_banner(page2), message="忽略此版本后横幅消失")
+    await page2.reload(wait_until="networkidle")
+    await page2.get_by_role("heading", name="总览").wait_for()
+    await page2.wait_for_timeout(900)
+    assert await page2.get_by_text("发现新版本 v9.9.9").count() == 0
+    ignored = await page2.evaluate("() => localStorage.getItem('wechatip-update-ignored')")
+    assert ignored == "9.9.9", ignored
+    assert not errors2, f"忽略版本场景出现浏览器错误：{errors2}"
+    await ctx2.close()
 
 
 async def main() -> int:
@@ -418,8 +556,10 @@ async def main() -> int:
                 await run_captcha_scene(browser, origin)
             async with demo_server("expired", 8797) as origin:
                 await run_expired_scene(browser, origin)
-            async with demo_server("qr", 8796, session="expired") as origin:
+            async with demo_server("qr", 8796, session="expired", notify=True) as origin:
                 await run_expired_session_scene(browser, origin)
+            async with demo_server("qr", 8795, update=True) as origin:
+                await run_update_scene(browser, origin)
         finally:
             await browser.close()
     print("界面冒烟测试全部通过，截图已保存到 测试/screenshots/")

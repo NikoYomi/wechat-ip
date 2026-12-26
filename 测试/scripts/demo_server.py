@@ -31,6 +31,8 @@ sys.path.insert(0, str(ROOT / "测试" / "backend"))
 import uvicorn  # noqa: E402
 
 from fakes import FakeAutomation, FakeDetector, ok_detection  # noqa: E402
+from mock_github_server import MockGitHubServer, MockGitHubState  # noqa: E402
+from mock_wecom_api import MockWecomApiServer, MockWecomApiState  # noqa: E402
 from wechatip.config import Settings  # noqa: E402
 from wechatip.db import Database  # noqa: E402
 from wechatip.main import create_app  # noqa: E402
@@ -177,7 +179,7 @@ class DemoLogin:
         return None
 
 
-def seed(settings: Settings, session_expired: bool = False) -> None:
+def seed(settings: Settings, session_expired: bool = False, notify_enabled: bool = False) -> None:
     now = time.time()
     db = Database(settings.db_path)
     session = SessionStore(settings.session_path)
@@ -217,6 +219,18 @@ def seed(settings: Settings, session_expired: bool = False) -> None:
     db.add_event("success", "login", "扫码登录成功，会话已保存并开始保活", ts=now - 3600)
     if session_expired:
         db.add_event("error", "login", "登录已失效，请重新扫码登录", ts=now - 30)
+    if notify_enabled:
+        db.set_kv(
+            "notify_settings",
+            {
+                "enabled": True,
+                "corpid": "wwdemo",
+                "agent_id": 1000002,
+                "secret": "demo-secret-123",
+                "touser": "@all",
+                "base_url": "http://192.0.2.10:8723",
+            },
+        )
     db.add_event(
         "info",
         "ip",
@@ -233,11 +247,38 @@ def seed(settings: Settings, session_expired: bool = False) -> None:
 def main() -> None:
     scene = os.environ.get("DEMO_SCENE", "qr")
     session_expired = os.environ.get("DEMO_SESSION", "valid") == "expired"
+    notify_enabled = os.environ.get("DEMO_NOTIFY", "0") == "1"
+    update_demo = os.environ.get("DEMO_UPDATE", "0") == "1"
     port = int(os.environ.get("DEMO_PORT", "8799"))
     host = os.environ.get("DEMO_HOST", "127.0.0.1")
     data_dir = ROOT / "测试" / "tmp" / "demo-data" / f"{scene}-{'expired' if session_expired else 'valid'}"
     if data_dir.exists():
         shutil.rmtree(data_dir)
+
+    # 假的企业微信应用消息 API：演示/冒烟里的通知推送与「发送测试消息」都走它，不访问真实企业微信
+    api_state = MockWecomApiState()
+    api_server = MockWecomApiServer(api_state).start()
+
+    # 假的 GitHub Releases API：版本检查走本地 mock，不访问外网
+    if update_demo:
+        github_state = MockGitHubState(
+            release={
+                "tag_name": "v9.9.9",
+                "html_url": "https://github.com/NikoYomi/wechat-ip/releases/tag/v9.9.9",
+                "published_at": "2026-12-26T10:00:00Z",
+                "body": "## 更新内容\n- 新增企业微信通知\n- 新增版本检查\n- 其他问题修复",
+            }
+        )
+    else:
+        github_state = MockGitHubState(
+            release={
+                "tag_name": "v0.1.0",
+                "html_url": "https://github.com/NikoYomi/wechat-ip/releases/tag/v0.1.0",
+                "published_at": "2026-12-26T10:00:00Z",
+                "body": "初始版本",
+            }
+        )
+    github_server = MockGitHubServer(github_state).start()
 
     settings = Settings(
         data_dir=data_dir,
@@ -247,8 +288,10 @@ def main() -> None:
         static_dir=ROOT / "web" / "dist",
         ip_check_interval=180,
         keepalive_interval=300,
+        wecom_api_origin=api_server.origin,
+        update_url=github_server.release_url,
     )
-    seed(settings, session_expired=session_expired)
+    seed(settings, session_expired=session_expired, notify_enabled=notify_enabled)
 
     db = Database(settings.db_path)
     session = SessionStore(settings.session_path)
@@ -261,8 +304,13 @@ def main() -> None:
         automation=automation,
         login_manager=login,
         start_scheduler=True,
+        notify_poll_interval=0.05,
     )
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+    try:
+        uvicorn.run(app, host=host, port=port, log_level="warning")
+    finally:
+        api_server.close()
+        github_server.close()
 
 
 if __name__ == "__main__":

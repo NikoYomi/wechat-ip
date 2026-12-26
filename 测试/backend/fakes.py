@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 
 from wechatip.ip_service import IpDetection
 from wechatip.login import LoginFlowError
@@ -149,3 +150,80 @@ class FakeLogin:
         self._state = "need_captcha"
         self._qr = None
         self._message = "需要短信验证"
+
+
+class FakeNotifyLogin:
+    """供通知流程测试使用的假 LoginManager：状态机由测试手动推进。"""
+
+    def __init__(self, qr_data_url: str, now=time.time):
+        self.qr_data_url = qr_data_url
+        self.now = now
+        self._state = "idle"
+        self._qr: str | None = None
+        self._expires: float | None = None
+        self._seq = 0
+        self._message = ""
+        self.start_calls = 0
+        self.refresh_calls = 0
+        self.cancel_calls = 0
+        self.fail_next_start = False
+
+    def to_public(self) -> dict:
+        return {
+            "state": self._state,
+            "qr_image": self._qr,
+            "expires_at": self._expires,
+            "ttl": 115,
+            "message": self._message,
+        }
+
+    async def start(self) -> dict:
+        self.start_calls += 1
+        if self.fail_next_start:
+            self.fail_next_start = False
+            self._state = "error"
+            self._qr = None
+            self._expires = None
+            self._message = "获取登录二维码失败：模拟失败"
+            return self.to_public()
+        self._seq += 1
+        self._state = "qr_pending"
+        self._qr = self.qr_data_url
+        self._expires = self.now() + 115 + self._seq * 0.001
+        self._message = "请使用企业微信 App 扫码登录"
+        return self.to_public()
+
+    async def refresh(self) -> dict:
+        self.refresh_calls += 1
+        if self._state == "need_captcha":
+            return self.to_public()
+        return await self.start()
+
+    async def cancel(self) -> dict:
+        self.cancel_calls += 1
+        self._state = "idle"
+        self._qr = None
+        self._expires = None
+        self._message = ""
+        return self.to_public()
+
+    async def shutdown(self) -> None:
+        return None
+
+    # ---- 测试推进状态 ----
+    def expire(self) -> None:
+        self._state = "expired"
+        self._qr = None
+        self._expires = None
+        self._message = "二维码已过期，请点击刷新"
+
+    def set_need_captcha(self) -> None:
+        self._state = "need_captcha"
+        self._qr = None
+        self._message = "需要短信验证"
+
+    def succeed(self) -> None:
+        self._state = "success"
+        self._qr = None
+        self._expires = None
+        self._message = "登录成功"
