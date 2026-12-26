@@ -17,7 +17,7 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Iterable
 
-DEFAULT_VERSION = "0.1.1"
+DEFAULT_VERSION = "0.1.2"
 DEFAULT_UPDATE_URL = "https://api.github.com/repos/NikoYomi/wechat-ip/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/NikoYomi/wechat-ip/releases"
 

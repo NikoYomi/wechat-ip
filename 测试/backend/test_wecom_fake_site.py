@@ -20,7 +20,12 @@ from wechatip.config import Settings
 from wechatip.db import Database
 from wechatip.login import LoginFlowError, LoginManager
 from wechatip.session import SessionStore
-from wechatip.wecom import SessionExpiredError, WeComAutomation
+from wechatip.wecom import (
+    SessionCheckInconclusive,
+    SessionExpiredError,
+    WeComAutomation,
+    url_diag,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -35,6 +40,9 @@ class Env:
             login_qr_ttl=setting_overrides.pop("login_qr_ttl", 115),
             trusted_ip_limit=setting_overrides.pop("trusted_ip_limit", 3),
             trusted_ip_separator=setting_overrides.pop("trusted_ip_separator", ";"),
+            # 测试默认用较短预算（正常 mock 页面瞬间渲染）；慢渲染测试单独覆盖 page_timeout
+            page_timeout=setting_overrides.pop("page_timeout", 8.0),
+            action_timeout=setting_overrides.pop("action_timeout", 1.5),
             **setting_overrides,
         )
         self.state = state
@@ -310,3 +318,143 @@ class TestUpdateApp:
             new_sid = next(c["value"] for c in env.session.load()["cookies"] if c["name"] == "sid")
             assert new_sid != old_sid
             assert new_sid in env.state.sessions
+
+
+class TestSlowRenderAndDiagnostics:
+    async def test_url_diag_strips_query_and_keeps_hash(self):
+        assert (
+            url_diag(
+                "https://work.weixin.qq.com/wework_admin/frame?code=secret123#apps/modApiApp/1000002?x=1"
+            )
+            == "work.weixin.qq.com/wework_admin/frame#apps/modApiApp/1000002"
+        )
+        login = url_diag("https://work.weixin.qq.com/wework_admin/loginpage_wx?from=myhome&token=SECRET")
+        assert login == "work.weixin.qq.com/wework_admin/loginpage_wx"
+        assert "secret" not in login.lower() and "token" not in login.lower()
+        assert url_diag("") == "空"
+        assert url_diag("not a url") == "not a url"
+
+    async def test_slow_render_over_8s_still_succeeds(self, tmp_path):
+        """DOM 延迟 12 秒才出现（远超旧的 8s 固定等待）也能成功更新。"""
+        state = mock_wecom.MockWecomState(app_ips={"1000002": ["198.51.100.1"]})
+        async with make_env(tmp_path, state, page_timeout=20.0, action_timeout=8.0) as env:
+            await do_login(env)
+            state.frame_render_delay_ms = 12000
+            started = time.monotonic()
+            result = await env.automation.update_app("1000002", ["192.0.2.99"])
+            elapsed = time.monotonic() - started
+            assert result.ok is True, result.message
+            assert elapsed >= 11.5, f"应真的等待了慢渲染，实际 {elapsed:.2f}s"
+            assert state.app_ips["1000002"] == ["198.51.100.1", "192.0.2.99"]
+            # 只加载了一次（没白重试）
+            assert state.frame_views >= 2  # 之前登录一次 + 本次更新一次
+
+    async def test_timeout_retries_once_then_succeeds(self, tmp_path):
+        """第一次加载超过预算（模拟卡住 60s 才渲染），自动重试第二次立即就绪并成功。"""
+        state = mock_wecom.MockWecomState(app_ips={"1000002": []})
+        async with make_env(tmp_path, state, page_timeout=1.2, action_timeout=3.0) as env:
+            await do_login(env)
+            before = state.frame_views
+            state.frame_delay_queue = [60000, 0]
+            result = await env.automation.update_app("1000002", ["192.0.2.99"])
+            assert result.ok is True, result.message
+            assert state.frame_views - before >= 2, "超时后应重新加载一次"
+            assert state.app_ips["1000002"] == ["192.0.2.99"]
+
+    async def test_timeout_twice_reports_actionable_diagnostics(self, tmp_path):
+        """两次都超时：不再等满 8s，而是按配置预算失败并给出 URL/标题/正文诊断（不含 query）。"""
+        state = mock_wecom.MockWecomState()
+        async with make_env(tmp_path, state, page_timeout=0.8, action_timeout=0.5) as env:
+            await do_login(env)
+            before = state.frame_views
+            state.frame_render_delay_ms = 60000
+            started = time.monotonic()
+            result = await env.automation.update_app("1000002", ["192.0.2.99"])
+            elapsed = time.monotonic() - started
+            msg = result.message
+            assert result.ok is False
+            assert "已重试 1 次" in msg and "未能进入管理后台" in msg
+            assert "URL=" in msg and "/wework_admin/frame#apps/modApiApp/1000002" in msg
+            url_part = msg.split("URL=", 1)[1].split("；", 1)[0]
+            assert "?" not in url_part, f"诊断 URL 不应包含 query：{url_part}"
+            assert "标题=企业微信管理后台" in msg
+            assert "正文=" in msg
+            assert state.frame_views - before >= 2
+            assert 1.2 <= elapsed < 8.0, f"应按配置预算失败而非旧 8s，实际 {elapsed:.2f}s"
+            assert state.app_ips["1000002"] == ["198.51.100.1", "203.0.113.2"]
+
+    async def test_redirected_away_page_diagnostic(self, tmp_path):
+        """页面被带到非管理后台地址时，超时诊断里能看到实际跳转的 host+path（去掉 query）。"""
+        state = mock_wecom.MockWecomState()
+        async with make_env(tmp_path, state, page_timeout=0.6, action_timeout=0.4) as env:
+            await do_login(env)
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+            import threading
+
+            class RedirectHandler(BaseHTTPRequestHandler):
+                def log_message(self, *args):  # noqa: D401
+                    return
+
+                def do_GET(self):  # noqa: N802
+                    if self.path.startswith("/wework_admin/frame"):
+                        self.send_response(302)
+                        self.send_header("Location", "/other/page?token=SECRET")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    body = b"<html><head><title>Other Page</title></head><body>redirected away</body></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+            httpd.daemon_threads = True
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                env.settings.wecom_origin = f"http://127.0.0.1:{httpd.server_address[1]}"
+                result = await env.automation.update_app("1000002", ["192.0.2.99"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=3)
+            assert result.ok is False
+            msg = result.message
+            assert "已重试 1 次" in msg
+            assert "URL=127.0.0.1:" in msg and "/other/page" in msg
+            assert "SECRET" not in msg and "token=" not in msg
+            assert "标题=Other Page" in msg
+            assert "redirected away" in msg
+
+    async def test_keepalive_slow_render_is_inconclusive_not_expired(self, tmp_path):
+        """保活校验页面超时：不判定登录失效、不记录「登录已失效」事件、错误只记一次，恢复后清除。"""
+        state = mock_wecom.MockWecomState()
+        async with make_env(tmp_path, state, page_timeout=0.8, action_timeout=0.5) as env:
+            await do_login(env)
+            assert await env.automation.keepalive() is True
+            state.frame_render_delay_ms = 60000
+            with pytest.raises(SessionCheckInconclusive) as excinfo:
+                await env.automation.keepalive()
+            detail = str(excinfo.value)
+            assert "等待管理后台渲染超时" in detail and "URL=" in detail
+            assert env.db.get_kv("session_status") == "valid"
+            assert env.db.get_kv("session_check_error")
+
+            def warn_events():
+                return [
+                    e for e in env.db.list_events(limit=50) if "暂未判定登录失效" in e["message"]
+                ]
+
+            assert len(warn_events()) == 1
+            assert not any(
+                "登录已失效，请重新扫码登录" == e["message"] for e in env.db.list_events(limit=50)
+            )
+            with pytest.raises(SessionCheckInconclusive):
+                await env.automation.keepalive()
+            assert len(warn_events()) == 1  # 同一错误不刷屏
+
+            state.frame_render_delay_ms = 0
+            assert await env.automation.keepalive() is True
+            assert env.db.get_kv("session_check_error") is None

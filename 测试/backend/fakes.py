@@ -56,6 +56,7 @@ class FakeAutomation:
         self.db = db
         self.keepalive_ok = True
         self.keepalive_calls = 0
+        self.keepalive_exception: Exception | None = None
         self.results: dict = {}
         self.update_calls: list[tuple[str, list[str]]] = []
         self.mark_expired_calls = 0
@@ -63,6 +64,8 @@ class FakeAutomation:
 
     async def keepalive(self) -> bool:
         self.keepalive_calls += 1
+        if self.keepalive_exception is not None:
+            raise self.keepalive_exception
         if self.keepalive_ok:
             self.db.set_kv("session_status", "valid")
             return True

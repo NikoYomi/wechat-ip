@@ -15,6 +15,7 @@ from urllib.parse import urljoin
 from .wecom import (
     CAPTCHA_CONFIRM_SELECTOR,
     CAPTCHA_PANEL_SELECTOR,
+    FRAME_PATH,
     WeComAutomation,
     _auto_accept_dialog,
     _is_logged_in_now,
@@ -56,6 +57,7 @@ class LoginManager:
         self._page: Any = None
         self._poll_task: asyncio.Task[None] | None = None
         self._bg_tasks: set[asyncio.Task[None]] = set()
+        self._frame_seen_at: float | None = None
 
     # ---------- 公开状态 ----------
     def to_public(self) -> dict[str, Any]:
@@ -79,6 +81,7 @@ class LoginManager:
         self._state = "qr_pending"
         self._qr_image = None
         self._expires_at = None
+        self._frame_seen_at = None
         self._message = "正在获取登录二维码…"
         try:
             context = await self.automation.browser.new_context()
@@ -113,6 +116,7 @@ class LoginManager:
         self._state = "idle"
         self._qr_image = None
         self._expires_at = None
+        self._frame_seen_at = None
         self._message = ""
         return self.to_public()
 
@@ -282,6 +286,18 @@ class LoginManager:
                     self._message = "需要短信验证：请输入企业微信发送的验证码"
                     return
                 if self._expires_at is not None and self.now() >= self._expires_at:
+                    # 已扫码跳进管理后台但 SPA 尚在渲染（弱性能设备可能很慢）：
+                    # 给 page_timeout 的宽限，避免刚扫完码就被判「二维码已过期」。
+                    try:
+                        current_url = page.url
+                    except Exception:  # noqa: BLE001
+                        current_url = ""
+                    if FRAME_PATH in current_url and "loginpage" not in current_url:
+                        if self._frame_seen_at is None:
+                            self._frame_seen_at = self.now()
+                        if self.now() < self._expires_at + max(1.0, self.settings.page_timeout):
+                            await asyncio.sleep(0.6)
+                            continue
                     self._state = "expired"
                     self._qr_image = None
                     self._message = "二维码已过期，请点击刷新"
@@ -310,6 +326,7 @@ class LoginManager:
         self._state = "success"
         self._qr_image = None
         self._expires_at = None
+        self._frame_seen_at = None
         self._message = "登录成功，会话已保存并开始保活"
         await self._close_runtime()
         self._spawn_success_callback()

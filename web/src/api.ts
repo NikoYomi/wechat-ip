@@ -1,4 +1,5 @@
 import type {
+  AppBatchResult,
   AppRecord,
   EventRecord,
   IpCheckResult,
@@ -88,6 +89,8 @@ export const api = {
   status: () => request<StatusResponse>("/status"),
   apps: () => request<AppRecord[]>("/apps"),
   addApp: (input: string) => request<AppRecord>("/apps", { method: "POST", body: { input } }),
+  addApps: (input: string) =>
+    request<AppBatchResult>("/apps/batch", { method: "POST", body: { input } }),
   setAppEnabled: (appId: string, enabled: boolean) =>
     request<AppRecord>(`/apps/${encodeURIComponent(appId)}`, {
       method: "PATCH",

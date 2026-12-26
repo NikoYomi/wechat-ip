@@ -173,42 +173,72 @@ async def run_main_flow(browser, origin: str) -> None:
     await page.locator("aside").get_by_role("button", name="切换为暗色主题").click()
     await page.wait_for_timeout(300)
 
-    # 应用管理：添加（完整 URL）→ 停用 → 启用 → 非法输入 → 删除
+    # 应用管理：单个地址添加（完整 URL）→ 停用 → 启用 → 批量添加（混合分隔符/URL/重复/无效）→ 删除
     await page.locator("aside").get_by_role("button", name="应用管理").click()
     await page.get_by_role("heading", name="应用管理").wait_for()
     await settle(page)
     await shot(page, "03-apps.png")
 
+    def app_card(app_id: str):
+        return page.locator('section[aria-labelledby="apps-list-title"] li', has_text=app_id)
+
     app_input = page.get_by_label("应用地址或应用 ID")
     await app_input.fill(
         "https://work.weixin.qq.com/wework_admin/frame#apps/modApiApp/3000004"
     )
-    await page.get_by_text("将添加应用 ID").wait_for()
+    await page.get_by_text("将添加 1 个应用：").wait_for()
     await page.get_by_role("button", name="添加应用").click()
-    await page.get_by_text("已添加应用 3000004").wait_for()
-    await page.locator("li", has_text="3000004").first.wait_for()
+    await page.get_by_text("成功添加 1 个应用").first.wait_for()
+    await app_card("3000004").first.wait_for()
 
     await page.get_by_role("switch", name="停用应用 3000004").click()
     await page.get_by_role("switch", name="启用应用 3000004").wait_for()
     await page.get_by_role("switch", name="启用应用 3000004").click()
     await page.get_by_role("switch", name="停用应用 3000004").wait_for()
 
+    # 批量添加：中文/英文逗号、顿号、换行、分号、空格混合；含完整 URL、输入内重复、已存在与无效项
+    await app_input.fill(
+        "3000005, 3000006，3000005、\n"
+        "https://work.weixin.qq.com/wework_admin/frame#apps/modApiApp/3000007; "
+        "3000004 bad-id-xyz"
+    )
+    # 预览按「规范化后的输入」计数（含已存在但格式合法的 3000004）：4 个候选、1 项重复输入被合并、1 项无效
+    await page.get_by_text("将添加 4 个应用：").wait_for()
+    await page.get_by_text("3000005、3000006、3000007、3000004").wait_for()
+    await page.get_by_text("已合并 1 项重复输入").wait_for()
+    await page.get_by_text("另有 1 项无法识别").wait_for()
+    await page.get_by_role("button", name="添加应用").click()
+    await page.get_by_text("成功添加 3 个应用，跳过 2 个重复，1 个无效").first.wait_for()
+    await app_card("3000005").first.wait_for()
+    await app_card("3000006").first.wait_for()
+    await app_card("3000007").first.wait_for()
+    await page.get_by_text("输入中重复，已合并").wait_for()
+    await page.get_by_text("已在列表中").wait_for()
+    await page.get_by_text("bad-id-xyz").wait_for()
+    await page.get_by_text("无法识别的应用地址").wait_for()
+    await settle(page, 350)
+    await shot(page, "03b-apps-batch-add.png")
+
+    # 仅无效输入：不新增应用，逐条报告原因
     await app_input.fill("not-an-app")
     await page.get_by_role("button", name="添加应用").click()
-    await page.get_by_role("alert").filter(has_text="无法识别的应用地址").wait_for()
+    await page.get_by_text("没有新增应用，1 个无效").first.wait_for()
+    await page.get_by_text("not-an-app").first.wait_for()
+
     await app_input.fill("")
     await wait_until(
         lambda: page.get_by_role("button", name="添加应用").is_disabled(),
         message="清空输入后添加按钮禁用",
     )
 
-    await page.get_by_role("button", name="删除应用 3000004").click()
-    await page.get_by_role("button", name="确认删除").click()
-    await page.get_by_text("已删除应用 3000004").wait_for()
-    await wait_until(
-        lambda: _count_is_zero(page.locator("li", has_text="3000004")),
-        message="应用 3000004 已从列表移除",
-    )
+    for app_id in ("3000004", "3000005", "3000006", "3000007"):
+        await page.get_by_role("button", name=f"删除应用 {app_id}").click()
+        await page.get_by_role("button", name="确认删除").click()
+        await page.get_by_text(f"已删除应用 {app_id}").first.wait_for()
+        await wait_until(
+            lambda aid=app_id: _count_is_zero(app_card(aid)),
+            message=f"应用 {app_id} 已从列表移除",
+        )
 
     # 事件日志与级别筛选
     await page.locator("aside").get_by_role("button", name="事件日志").click()
@@ -228,7 +258,7 @@ async def run_main_flow(browser, origin: str) -> None:
     await page.get_by_role("heading", name="设置").wait_for()
     # 关于与版本：mock GitHub 返回 v0.1.0 = 当前版本
     await page.get_by_text("已是最新版本").first.wait_for(timeout=10000)
-    await page.get_by_text("v0.1.1 · 会话仅保存在本机").wait_for()
+    await page.get_by_text("v0.1.2 · 会话仅保存在本机").wait_for()
     await settle(page)
     await shot(page, "05-settings.png")
     await page.get_by_label("IP 检测间隔").select_option("300")
@@ -488,14 +518,14 @@ async def run_update_scene(browser, origin: str) -> None:
     await page.goto(origin + "/", wait_until="networkidle")
     await page.get_by_role("heading", name="总览").wait_for()
     await page.get_by_text("发现新版本 v9.9.9").first.wait_for(timeout=10000)
-    await page.get_by_text("v0.1.1").first.wait_for()
+    await page.get_by_text("v0.1.2").first.wait_for()
     await settle(page, 500)
     await shot(page, "17-update-banner.png")
 
     # 设置 → 关于与版本：显示更新信息与 Release 链接
     await page.locator("aside").get_by_role("button", name="设置").click()
     await page.get_by_role("heading", name="设置").wait_for()
-    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.1）").wait_for()
+    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.2）").wait_for()
     release_link = page.get_by_role("link", name="查看 Release", exact=True)
     assert (
         await release_link.get_attribute("href")
@@ -503,7 +533,7 @@ async def run_update_scene(browser, origin: str) -> None:
     )
     await page.get_by_role("button", name="检查更新").click()
     await page.wait_for_timeout(500)
-    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.1）").wait_for()
+    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.2）").wait_for()
     await settle(page, 200)
     await shot(page, "18-settings-about-update.png")
 
@@ -549,7 +579,7 @@ async def run_update_ghcr_scene(browser, origin: str) -> None:
     await page.goto(origin + "/", wait_until="networkidle")
     await page.get_by_role("heading", name="总览").wait_for()
     await page.get_by_text("发现新版本 v0.2.0").first.wait_for(timeout=10000)
-    await page.get_by_text("v0.1.1").first.wait_for()
+    await page.get_by_text("v0.1.2").first.wait_for()
     # 回退模式下没有 Release 说明与发布时间，前端仍要正常展示且不报错
     assert await page.get_by_text("Release 说明").count() == 0
     assert await page.get_by_text("发布于").count() == 0
@@ -564,7 +594,7 @@ async def run_update_ghcr_scene(browser, origin: str) -> None:
     # 设置 → 关于与版本：无备注也正常显示
     await page.locator("aside").get_by_role("button", name="设置").click()
     await page.get_by_role("heading", name="设置").wait_for()
-    await page.get_by_text("发现新版本 v0.2.0（当前 v0.1.1）").wait_for()
+    await page.get_by_text("发现新版本 v0.2.0（当前 v0.1.2）").wait_for()
     about_link = page.get_by_role("link", name="查看 Release", exact=True)
     assert (
         await about_link.get_attribute("href")

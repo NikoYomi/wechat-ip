@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 from .config import Settings
 from .db import Database
 from .ip_service import IpDetection, IpDetector, ips_changed
-from .wecom import SessionExpiredError, UpdateResult, scrub_message
+from .wecom import SessionCheckInconclusive, SessionExpiredError, UpdateResult, scrub_message
 
 logger = logging.getLogger(__name__)
 
@@ -413,15 +413,22 @@ class Scheduler:
         if self._run_lock.locked():
             return False
         result = False
+        inconclusive = False
         async with self._run_lock:
             try:
                 result = await self.automation.keepalive()
+            except SessionCheckInconclusive as exc:
+                # 页面加载超时等不确定情况：不判定失效、不触发登录通知（下次保活再试）
+                logger.warning("会话保活校验未完成: %s", scrub_message(str(exc), 150))
+                inconclusive = True
+                result = False
             except Exception as exc:  # noqa: BLE001
                 logger.warning("会话保活异常: %s", scrub_message(str(exc), 150))
                 self.db.add_event(
                     "warning", "login", "会话保活异常：" + scrub_message(str(exc), 150), ts=self.now()
                 )
+                inconclusive = True
                 result = False
-        if not result:
+        if not result and not inconclusive:
             await self._fire_session_invalid()
         return result

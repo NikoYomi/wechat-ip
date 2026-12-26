@@ -99,5 +99,38 @@ export function previewAppId(raw: string): string | null {
   if (/^\d{4,20}$/.test(text)) return text;
   const match =
     text.match(/modApiApp\/(\d{4,20})(?!\d)/) ?? text.match(/(?:#|\/)apps\/(\d{4,20})(?!\d)/);
-  return match ? match[1] : null;
+  if (match) return match[1];
+  const stripped = text.replace(/\/+$/, "");
+  return /^\d{4,20}$/.test(stripped) ? stripped : null;
+}
+
+export interface AppInputPreview {
+  ids: string[];
+  invalidCount: number;
+  duplicateCount: number;
+}
+
+const BATCH_SPLIT_RE = /[,，;；、\s]+/;
+
+/** 批量输入预览：按与后端一致的规则切分并规范化（, ， ; ； 、 空白/换行）。 */
+export function previewAppBatch(raw: string): AppInputPreview {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  let invalidCount = 0;
+  let duplicateCount = 0;
+  for (const token of raw.trim().split(BATCH_SPLIT_RE)) {
+    if (!token) continue;
+    const id = previewAppId(token);
+    if (id === null) {
+      invalidCount += 1;
+      continue;
+    }
+    if (seen.has(id)) {
+      duplicateCount += 1;
+      continue;
+    }
+    seen.add(id);
+    ids.push(id);
+  }
+  return { ids, invalidCount, duplicateCount };
 }

@@ -23,6 +23,7 @@ export interface SessionInfo {
   checked_at: number | null;
   keepalive_at: number | null;
   next_keepalive_at: number | null;
+  check_error?: string | null;
 }
 
 export interface LoginInfo {
@@ -94,6 +95,25 @@ export interface EventRecord {
   level: EventLevel;
   category: EventCategory;
   message: string;
+}
+
+export interface AppBatchSkipped {
+  input: string;
+  app_id: string;
+  reason: string;
+}
+
+export interface AppBatchInvalid {
+  input: string;
+  message: string;
+}
+
+export interface AppBatchResult {
+  added: AppRecord[];
+  skipped: AppBatchSkipped[];
+  invalid: AppBatchInvalid[];
+  summary: string;
+  counts: { added: number; skipped: number; invalid: number };
 }
 
 export interface UpdateResultItem {

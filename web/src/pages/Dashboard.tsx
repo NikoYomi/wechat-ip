@@ -349,6 +349,18 @@ export function Dashboard({
             )}
           </div>
 
+          {session.check_error ? (
+            <p
+              role="status"
+              className="mt-3 flex items-start gap-1.5 rounded-xl border border-warn/25 bg-warn/10 px-3 py-2 text-xs text-warn"
+            >
+              <IconAlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span className="[overflow-wrap:anywhere]">
+                上次保活校验未完成（页面加载过慢，暂未判定失效）：{session.check_error}
+              </span>
+            </p>
+          ) : null}
+
           <div className="mt-auto space-y-2 pt-5">
             {confirmLogout ? (
               <div className="flex items-center gap-2">

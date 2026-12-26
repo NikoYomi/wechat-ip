@@ -160,6 +160,9 @@ class Settings:
     github_token: str = ""  # 只用于请求 GitHub API，绝不返回给前端或写入日志/事件
     ghcr_api_origin: str = "https://ghcr.io"
     ghcr_repository: str = "nikoyomi/wechat-ip"
+    # 浏览器页面加载等待（秒）：弱性能 NAS（如 J1900）上企业微信 SPA 渲染很慢
+    page_timeout: float = 45.0  # 打开页面 + 等待进入后台/应用页就绪的总预算（超时后重试一次）
+    action_timeout: float = 15.0  # 单个页面动作（等配置入口/编辑框/保存后弹窗关闭）的等待预算
 
     @property
     def db_path(self) -> Path:
@@ -211,6 +214,13 @@ class Settings:
                 "WECHATIP_GHCR_REPOSITORY 需为 owner/name 形式（如 nikoyomi/wechat-ip）"
             )
 
+        page_timeout = _parse_float(env, "WECHATIP_PAGE_TIMEOUT", 45.0)
+        if not 3.0 <= page_timeout <= 600.0:
+            raise ValueError("WECHATIP_PAGE_TIMEOUT 需在 3–600 秒之间")
+        action_timeout = _parse_float(env, "WECHATIP_ACTION_TIMEOUT", 15.0)
+        if not 1.0 <= action_timeout <= 300.0:
+            raise ValueError("WECHATIP_ACTION_TIMEOUT 需在 1–300 秒之间")
+
         return cls(
             data_dir=data_dir,
             host=env.get("WECHATIP_HOST", "0.0.0.0"),
@@ -242,4 +252,6 @@ class Settings:
             github_token=(env.get("WECHATIP_GITHUB_TOKEN") or "").strip(),
             ghcr_api_origin=(env.get("WECHATIP_GHCR_API_ORIGIN") or "https://ghcr.io").rstrip("/"),
             ghcr_repository=ghcr_repository,
+            page_timeout=page_timeout,
+            action_timeout=action_timeout,
         )

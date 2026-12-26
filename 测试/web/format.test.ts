@@ -6,6 +6,7 @@ import {
   formatCountdown,
   formatDateTime,
   levelLabel,
+  previewAppBatch,
   previewAppId,
   qrProgress,
   shortSource,
@@ -121,6 +122,45 @@ describe("previewAppId", () => {
     expect(previewAppId("12")).toBeNull();
     expect(previewAppId("abc")).toBeNull();
     expect(previewAppId("modApiApp/12ab")).toBeNull();
+  });
+});
+
+describe("previewAppBatch", () => {
+  it("parses mixed separators, ids and urls", () => {
+    const raw =
+      "1000002, 1000003，1000004、\n" +
+      "https://work.weixin.qq.com/wework_admin/frame#apps/modApiApp/1000002; 2000003\t" +
+      "modApiApp/3000004";
+    expect(previewAppBatch(raw)).toEqual({
+      ids: [
+        "1000002",
+        "1000003",
+        "1000004",
+        "1000002",
+        "2000003",
+        "3000004",
+      ],
+      invalidCount: 0,
+      duplicateCount: 0,
+    });
+  });
+
+  it("counts invalid tokens and collapses duplicates", () => {
+    expect(previewAppBatch("1000002, abc，1000002; 123 https://example.com/x")).toEqual({
+      ids: ["1000002"],
+      invalidCount: 3,
+      duplicateCount: 1,
+    });
+  });
+
+  it("empty input", () => {
+    expect(previewAppBatch("")).toEqual({ ids: [], invalidCount: 0, duplicateCount: 0 });
+    expect(previewAppBatch(" ,，; \n")).toEqual({ ids: [], invalidCount: 0, duplicateCount: 0 });
+  });
+
+  it("single previewAppId trims trailing slash for numeric ids", () => {
+    expect(previewAppId("1000002/")).toBe("1000002");
+    expect(previewAppId("1000002,2000003")).toBeNull();
   });
 });
 

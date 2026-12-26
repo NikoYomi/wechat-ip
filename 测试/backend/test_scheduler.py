@@ -302,6 +302,31 @@ class TestKeepaliveAndBusy:
         await env.scheduler.run_ip_check()
         assert env.detector.calls == 2
 
+    async def test_keepalive_inconclusive_does_not_fire_notify_hook(self, tmp_path):
+        from wechatip.wecom import SessionCheckInconclusive
+
+        env = make_scheduler(tmp_path)
+        fired: list[int] = []
+
+        async def hook() -> None:
+            fired.append(1)
+
+        env.scheduler.on_session_invalid = hook
+        # 页面加载超时等不确定情况：不判定失效、不触发登录通知
+        env.automation.keepalive_exception = SessionCheckInconclusive("页面加载超时")
+        assert await env.scheduler.run_keepalive() is False
+        assert fired == []
+        # 普通异常同样不当作登录失效
+        env.automation.keepalive_exception = RuntimeError("浏览器崩溃")
+        assert await env.scheduler.run_keepalive() is False
+        assert fired == []
+        # 明确保活失败（会话失效）才触发通知回调
+        env.automation.keepalive_exception = None
+        env.automation.keepalive_ok = False
+        assert await env.scheduler.run_keepalive() is False
+        assert fired == [1]
+        assert env.db.get_kv("session_status") == "expired"
+
 
 class TestSettings:
     async def test_apply_settings_validates_and_persists(self, tmp_path):

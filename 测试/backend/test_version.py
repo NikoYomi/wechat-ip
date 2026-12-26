@@ -103,7 +103,7 @@ class TestVersionHelpers:
         assert get_version() == "0.9.9"
         monkeypatch.setenv("WECHATIP_VERSION", "")
         # 未覆盖时取安装包元数据（与 pyproject 对齐的当前版本）
-        assert get_version() == "0.1.1"
+        assert get_version() == "0.1.2"
 
     def test_tail_exported_urls(self):
         assert DEFAULT_UPDATE_URL.endswith("/repos/NikoYomi/wechat-ip/releases/latest")
@@ -328,7 +328,7 @@ class TestVersionApi:
                 res = await client.get("/api/version")
                 assert res.status_code == 200
                 data = res.json()
-                assert data["current"] == "0.1.1"
+                assert data["current"] == "0.1.2"
                 assert data["latest"] == "0.2.0"
                 assert data["has_update"] is True
                 assert data["error"] == ""
@@ -355,7 +355,7 @@ class TestVersionApi:
                 res = await client.get("/api/version")
                 assert res.status_code == 200
                 data = res.json()
-                assert data["current"] == "0.1.1"
+                assert data["current"] == "0.1.2"
                 assert data["latest"] == ""
                 assert data["has_update"] is False
                 assert "500" in data["error"]
@@ -647,7 +647,7 @@ class TestVersionApiGhcr:
                 res = await client.get("/api/version")
                 assert res.status_code == 200
                 data = res.json()
-                assert data["current"] == "0.1.1"
+                assert data["current"] == "0.1.2"
                 assert data["latest"] == "0.2.0"
                 assert data["has_update"] is True
                 assert data["release_url"] == "https://github.com/NikoYomi/wechat-ip/releases"

@@ -7,7 +7,12 @@ import time
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from .app_ids import normalize_app_input
+from .app_ids import (
+    MAX_BATCH_APPS,
+    normalize_app_input,
+    parse_app_inputs,
+    split_app_input,
+)
 from .db import VALID_LEVELS, DuplicateAppError
 from .login import LoginFlowError
 from .notify import load_notify_config, public_notify_settings
@@ -17,6 +22,10 @@ router = APIRouter(prefix="/api")
 
 
 class AppCreateBody(BaseModel):
+    input: str
+
+
+class AppBatchCreateBody(BaseModel):
     input: str
 
 
@@ -82,6 +91,7 @@ def build_status(app) -> dict:
             "checked_at": db.get_kv("session_checked_at"),
             "keepalive_at": db.get_kv("session_keepalive_at"),
             "next_keepalive_at": scheduler.next_keepalive_at,
+            "check_error": db.get_kv("session_check_error"),
         },
         "login": state.login.to_public(),
         "scheduler": {"running": scheduler.is_running, "busy": scheduler.busy},
@@ -124,6 +134,72 @@ def add_app(request: Request, body: AppCreateBody) -> dict:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     db.add_event("info", "system", f"已添加应用 {app_id}")
     return record.to_dict()
+
+
+def _format_batch_summary(added: int, skipped: int, invalid: int) -> str:
+    parts: list[str] = []
+    if added:
+        parts.append(f"成功添加 {added} 个应用")
+    else:
+        parts.append("没有新增应用")
+    if skipped:
+        parts.append(f"跳过 {skipped} 个重复")
+    if invalid:
+        parts.append(f"{invalid} 个无效")
+    return "，".join(parts)
+
+
+@router.post("/apps/batch")
+def add_apps_batch(request: Request, body: AppBatchCreateBody) -> dict:
+    """批量添加应用：接受逗号/中文逗号/分号/顿号/空格/换行分隔的多个 ID 或应用管理页地址。
+
+    重复（输入内或已存在）自动跳过并逐个报告；无效项逐个报告原因；不会因为一个坏的而全部失败。
+    """
+    db = request.app.state.db
+    tokens = split_app_input(body.input)
+    if not tokens:
+        raise HTTPException(
+            status_code=400,
+            detail="请输入至少一个应用 ID 或应用地址（可用逗号、分号、顿号、空格或换行分隔多个）",
+        )
+    if len(tokens) > MAX_BATCH_APPS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"一次最多添加 {MAX_BATCH_APPS} 个应用（当前输入 {len(tokens)} 个），请分批添加",
+        )
+    parsed = parse_app_inputs(body.input)
+    added: list[dict] = []
+    skipped: list[dict] = []
+    for app_id in parsed.duplicates:
+        skipped.append({"input": app_id, "app_id": app_id, "reason": "输入中重复，已合并"})
+    for app_id in parsed.app_ids:
+        try:
+            record = db.add_app(app_id)
+        except DuplicateAppError:
+            skipped.append({"input": app_id, "app_id": app_id, "reason": "已在列表中"})
+            continue
+        added.append(record.to_dict())
+    invalid = [
+        {"input": token, "message": message} for token, message in parsed.invalid
+    ]
+    summary = _format_batch_summary(len(added), len(skipped), len(invalid))
+    if added or skipped or invalid:
+        added_ids = "、".join(item["app_id"] for item in added[:20])
+        if len(added) > 20:
+            added_ids += "…"
+        event_message = f"批量添加应用：{summary}"
+        if added_ids:
+            event_message += f"（{added_ids}）"
+        db.add_event(
+            "info" if added else "warning", "system", event_message, ts=time.time()
+        )
+    return {
+        "added": added,
+        "skipped": skipped,
+        "invalid": invalid,
+        "summary": summary,
+        "counts": {"added": len(added), "skipped": len(skipped), "invalid": len(invalid)},
+    }
 
 
 @router.patch("/apps/{app_id}")

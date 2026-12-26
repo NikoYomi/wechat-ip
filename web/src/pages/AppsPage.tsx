@@ -14,16 +14,18 @@ import {
   Toggle,
   type Tone,
 } from "../components/ui";
-import { previewAppId, timeAgo } from "../format";
+import { previewAppBatch, timeAgo } from "../format";
 import {
+  IconAlertTriangle,
   IconApps,
   IconCheckCircle,
   IconClock,
+  IconInfo,
   IconPlus,
   IconTrash,
   IconXCircle,
 } from "../icons";
-import type { AppRecord, AppStatus } from "../types";
+import type { AppBatchResult, AppRecord, AppStatus } from "../types";
 
 function appStatusMeta(status: AppStatus): { label: string; tone: Tone } {
   switch (status) {
@@ -49,24 +51,34 @@ export function AppsPage({
   const [input, setInput] = useState("");
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<AppBatchResult | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
 
-  const preview = previewAppId(input);
+  const preview = previewAppBatch(input);
+  const hasInput = input.trim() !== "";
 
   const handleAdd = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const value = input.trim();
     if (!value) {
-      setError("请输入应用地址或应用 ID");
+      setError("请输入至少一个应用 ID 或应用地址");
       return;
     }
     setAdding(true);
     setError(null);
+    setResult(null);
     try {
-      const record = await api.addApp(value);
-      setInput("");
-      pushToast("success", `已添加应用 ${record.app_id}`);
+      const res = await api.addApps(value);
+      setResult(res);
+      if (res.added.length > 0) {
+        setInput("");
+        pushToast("success", res.summary);
+      } else if (res.invalid.length > 0 && res.skipped.length === 0) {
+        pushToast("error", res.summary);
+      } else {
+        pushToast("info", res.summary);
+      }
       await onChanged();
     } catch (err) {
       setError(errorMessage(err));
@@ -114,15 +126,17 @@ export function AppsPage({
           <label htmlFor="app-input" className="block text-sm font-medium text-ink">
             应用地址或应用 ID
           </label>
-          <div className="flex flex-col gap-2.5 sm:flex-row">
-            <input
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-start">
+            <textarea
               id="app-input"
               name="app"
-              type="text"
-              inputMode="url"
+              rows={3}
               autoComplete="off"
               spellCheck={false}
-              placeholder="https://work.weixin.qq.com/wework_admin/frame#apps/modApiApp/1000002"
+              placeholder={
+                "例如：1000002, 1000003\n" +
+                "或粘贴多个应用管理页地址：#apps/modApiApp/1000004"
+              }
               value={input}
               onChange={(event) => {
                 setInput(event.target.value);
@@ -130,7 +144,7 @@ export function AppsPage({
               }}
               aria-describedby="app-input-help"
               aria-invalid={error ? true : undefined}
-              className="focus-ring h-11 min-w-0 flex-1 rounded-xl border border-line bg-surface-raised px-3.5 text-sm text-ink placeholder:text-ink-faint"
+              className="focus-ring min-h-[5.5rem] w-full min-w-0 flex-1 resize-y rounded-xl border border-line bg-surface-raised px-3.5 py-2.5 font-mono text-[13px] leading-relaxed text-ink placeholder:font-sans placeholder:text-ink-faint"
             />
             <Button
               type="submit"
@@ -144,23 +158,92 @@ export function AppsPage({
             </Button>
           </div>
           <p id="app-input-help" className="text-xs text-ink-muted">
-            支持完整的应用管理页地址（包含{" "}
+            支持<b className="font-medium text-ink">一次输入多个</b>：用英文/中文逗号（, ，）、分号（; ；）、顿号（、）、空格或换行分隔；每个可以是纯应用 ID（4–20 位数字）或完整应用管理页地址（含{" "}
             <code className="rounded bg-ink/5 px-1 py-0.5 font-mono text-[11px]">
               #apps/modApiApp/&lt;应用ID&gt;
             </code>
-            ），或直接输入纯应用 ID（4–20 位数字），系统会自动规范化。
+            ），系统自动规范化；重复的会自动跳过，无效项会逐条提示原因。
           </p>
           <p className="min-h-5 text-xs text-ink-muted" aria-live="polite">
-            {preview ? (
+            {preview.ids.length > 0 ? (
               <>
-                将添加应用 ID：
-                <span className="font-mono font-medium text-ink">{preview}</span>
+                将添加 {preview.ids.length} 个应用：
+                <span className="font-mono font-medium text-ink">
+                  {preview.ids.slice(0, 5).join("、")}
+                  {preview.ids.length > 5 ? " 等" : ""}
+                </span>
+                {preview.duplicateCount > 0
+                  ? `（已合并 ${preview.duplicateCount} 项重复输入）`
+                  : ""}
+                {preview.invalidCount > 0
+                  ? `（另有 ${preview.invalidCount} 项无法识别）`
+                  : ""}
               </>
-            ) : input.trim() && !error ? (
-              "未识别到应用 ID，请检查地址是否为应用管理页地址。"
+            ) : hasInput && preview.invalidCount > 0 ? (
+              `未识别到应用 ID（${preview.invalidCount} 项无法识别），请检查格式。`
             ) : null}
           </p>
           {error ? <InlineError>{error}</InlineError> : null}
+
+          {result ? (
+            <div className="space-y-2.5 border-t border-line pt-4" aria-live="polite">
+              <p
+                className={`text-sm font-medium [overflow-wrap:anywhere] ${
+                  result.added.length > 0
+                    ? "text-ink"
+                    : result.invalid.length > 0
+                      ? "text-danger"
+                      : "text-ink-muted"
+                }`}
+              >
+                {result.summary}
+              </p>
+              {result.added.length > 0 ? (
+                <ul className="flex flex-wrap gap-1.5" aria-label="已添加的应用">
+                  {result.added.map((item) => (
+                    <li
+                      key={item.app_id}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-ok/30 bg-ok/10 px-2.5 py-1 text-xs font-medium text-ok"
+                    >
+                      <IconCheckCircle className="h-3.5 w-3.5" />
+                      已添加 <span className="font-mono">{item.app_id}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              {result.skipped.length > 0 ? (
+                <ul className="space-y-1" aria-label="跳过的重复项">
+                  {result.skipped.map((item, index) => (
+                    <li
+                      key={`${item.app_id}-${index}-skip`}
+                      className="flex items-start gap-1.5 text-xs text-ink-muted"
+                    >
+                      <IconInfo className="mt-0.5 h-3.5 w-3.5 shrink-0 text-info" />
+                      <span className="[overflow-wrap:anywhere]">
+                        <span className="font-mono">{item.app_id}</span>：{item.reason}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              {result.invalid.length > 0 ? (
+                <ul className="space-y-1" aria-label="无效的输入项">
+                  {result.invalid.map((item, index) => (
+                    <li
+                      key={`${item.input}-${index}-invalid`}
+                      className="flex items-start gap-1.5 text-xs text-danger"
+                    >
+                      <IconAlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <span className="[overflow-wrap:anywhere]">
+                        <span className="font-mono">{item.input || "（空）"}</span>：
+                        {item.message}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          ) : null}
         </form>
       </Card>
 
@@ -182,7 +265,7 @@ export function AppsPage({
             <EmptyState
               icon={<IconApps className="h-5 w-5" />}
               title="还没有添加应用"
-              description="在企业微信管理后台打开「应用管理」→ 选择自建应用，复制页面地址或 URL 末尾的应用 ID，粘贴到上方输入框即可。"
+              description="在企业微信管理后台打开「应用管理」→ 选择自建应用，复制页面地址或 URL 末尾的应用 ID，粘贴到上方输入框即可（支持一次粘贴多个）。"
             />
           </Card>
         ) : (

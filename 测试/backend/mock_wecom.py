@@ -75,6 +75,17 @@ class MockWecomState:
         self.qr_poll_count = 0
         self.frame_views = 0
         self.save_attempts: list[dict] = []
+        # 慢渲染模拟：frame 页（含应用详情）的 DOM 内容延迟这么多毫秒才显示
+        # （body 先返回、内容在 display:none 容器里，延迟后才显示 → 等价于慢 SPA 渲染）。
+        # frame_delay_queue 非空时按次消费（模拟首次加载超时、重试后成功）。
+        self.frame_render_delay_ms: float = 0.0
+        self.frame_delay_queue: list[float] = []
+
+    def next_frame_delay_ms(self) -> float:
+        with self.lock:
+            if self.frame_delay_queue:
+                return self.frame_delay_queue.pop(0)
+            return self.frame_render_delay_ms
 
     def mark_scanned(self) -> None:
         """模拟用户用手机扫码。"""
@@ -210,12 +221,13 @@ class MockWecomServer:
                     if not sid:
                         return self._redirect("/wework_admin/loginpage_wx?from=myhome")
                     headers: dict[str, str] = {}
+                    delay_ms = state.next_frame_delay_ms()
                     with state.lock:
                         if state.rotate_cookie_on_frame:
                             state.sessions.pop(sid, None)
                             new_sid = state._new_session()
                             headers["Set-Cookie"] = f"sid={new_sid}; Path=/; Max-Age=3600"
-                    return self._html(200, FRAME_PAGE_HTML, headers)
+                    return self._html(200, frame_html_with_delay(delay_ms), headers)
 
                 if path == "/wework_admin/api/app":
                     if not self._valid_sid():
@@ -489,6 +501,22 @@ FRAME_PAGE_HTML = """<!doctype html>
   </script>
 </body></html>
 """
+
+
+def frame_html_with_delay(delay_ms: float) -> str:
+    """delay_ms > 0 时把 frame 页主体包进 display:none 容器，延迟后才显示（模拟慢渲染 SPA）。"""
+    if delay_ms <= 0:
+        return FRAME_PAGE_HTML
+    wrapped = FRAME_PAGE_HTML.replace(
+        "<body>", '<body><div id="frame-root" style="display:none">', 1
+    )
+    reveal = (
+        '</div><script>setTimeout(function(){var el=document.getElementById("frame-root");'
+        'if(el){el.style.display="block";}}, '
+        + f"{float(delay_ms):g}"
+        + ");</script></body>"
+    )
+    return wrapped.replace("</body>", reveal, 1)
 
 
 if __name__ == "__main__":

@@ -113,6 +113,27 @@ class TestSettings:
         with pytest.raises(ValueError):
             Settings.from_env({"WECHATIP_NOTIFY_AGENT_ID": "-5"})
 
+    def test_page_and_action_timeout_defaults(self):
+        settings = Settings.from_env({})
+        assert settings.page_timeout == 45.0
+        assert settings.action_timeout == 15.0
+
+    def test_page_and_action_timeout_overrides_and_validation(self):
+        settings = Settings.from_env(
+            {"WECHATIP_PAGE_TIMEOUT": "60", "WECHATIP_ACTION_TIMEOUT": "20"}
+        )
+        assert settings.page_timeout == 60.0
+        assert settings.action_timeout == 20.0
+        for env in (
+            {"WECHATIP_PAGE_TIMEOUT": "1"},
+            {"WECHATIP_PAGE_TIMEOUT": "9999"},
+            {"WECHATIP_PAGE_TIMEOUT": "abc"},
+            {"WECHATIP_ACTION_TIMEOUT": "0.5"},
+            {"WECHATIP_ACTION_TIMEOUT": "9999"},
+        ):
+            with pytest.raises(ValueError):
+                Settings.from_env(env)
+
 
 def make_db(tmp_path) -> Database:
     return Database(tmp_path / "test.db")
