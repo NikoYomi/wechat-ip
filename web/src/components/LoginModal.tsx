@@ -283,7 +283,9 @@ export function LoginModal({
                 <div className="space-y-0.5 text-sm">
                   <p className="font-medium text-ink">需要短信验证码</p>
                   <p className="text-ink-muted">
-                    {activeLogin?.message && !activeLogin.message.includes("需要短信验证")
+                    {activeLogin?.message &&
+                    !activeLogin.message.includes("需要短信验证") &&
+                    !activeLogin.message.includes("未通过")
                       ? activeLogin.message
                       : "请输入企业微信发送到手机短信的验证码。"}
                   </p>

@@ -15,15 +15,15 @@ import type { AppRecord, EventRecord } from "./types";
 
 const TABS: TabId[] = ["dashboard", "apps", "events", "settings"];
 
-function tabFromHash(): TabId {
+function tabFromHash(): TabId | null {
   const raw = window.location.hash.replace(/^#\/?/, "");
-  return (TABS as string[]).includes(raw) ? (raw as TabId) : "dashboard";
+  return (TABS as string[]).includes(raw) ? (raw as TabId) : null;
 }
 
 export default function App() {
   const pushToast = useToast();
   const { theme, toggleTheme } = useTheme();
-  const [tab, setTab] = useState<TabId>(tabFromHash);
+  const [tab, setTab] = useState<TabId>(() => tabFromHash() ?? "dashboard");
   const [loginOpen, setLoginOpen] = useState(false);
   const { status, error: statusError, refresh } = useStatus(loginOpen ? 1500 : 4000);
   const nowSec = useServerNow(status);
@@ -34,7 +34,10 @@ export default function App() {
   const [actionBusy, setActionBusy] = useState<"check" | "update" | null>(null);
 
   useEffect(() => {
-    const onHash = () => setTab(tabFromHash());
+    const onHash = () => {
+      const next = tabFromHash();
+      if (next) setTab(next);
+    };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);

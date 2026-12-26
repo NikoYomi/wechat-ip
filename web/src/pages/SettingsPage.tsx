@@ -124,7 +124,7 @@ export function SettingsPage({
 
         <div className="mt-5 flex items-start justify-between gap-4 rounded-2xl border border-line bg-surface-raised p-4">
           <div className="space-y-0.5">
-            <p id="auto-update-label" className="text-sm font-medium text-ink">
+            <p className="text-sm font-medium text-ink">
               检测到 IP 变化后自动更新可信 IP
             </p>
             <p className="text-xs text-ink-muted">
@@ -170,7 +170,7 @@ export function SettingsPage({
 
       <div className="flex flex-wrap items-center gap-3">
         <Button
-          variant="primary"
+          variant={dirty ? "primary" : "secondary"}
           onClick={handleSave}
           loading={saving}
           disabled={!dirty}

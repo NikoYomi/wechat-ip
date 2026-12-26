@@ -171,7 +171,7 @@ export function AppShell({
         </div>
       </nav>
 
-      <main id="main-content" className="lg:pl-64">
+      <main id="main-content" tabIndex={-1} className="outline-none lg:pl-64">
         <div className="mx-auto w-full max-w-6xl px-4 pb-28 pt-20 sm:px-6 lg:px-10 lg:pb-14 lg:pt-10">
           {children}
         </div>

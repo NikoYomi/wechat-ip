@@ -45,8 +45,13 @@ def create_app(
         settings.data_dir.mkdir(parents=True, exist_ok=True)
         db = Database(settings.db_path)
         session = SessionStore(settings.session_path)
-        if session.exists() and db.get_kv("session_status") in (None, "none"):
-            db.set_kv("session_status", "unknown")
+        current_session_status = db.get_kv("session_status")
+        if session.exists():
+            if current_session_status in (None, "none"):
+                db.set_kv("session_status", "unknown")
+        elif current_session_status in ("valid", "unknown", "expired"):
+            # 会话文件已被删除（例如手动清理）：回到未登录状态
+            db.set_kv("session_status", "none")
 
         browser = BrowserManager(
             headless=settings.headless,
@@ -60,7 +65,8 @@ def create_app(
             if scheduler_ref is None:
                 return
             try:
-                await scheduler_ref.run_ip_check(auto_update=True)
+                # 默认遵循 auto_update 设置：开启时自动同步，关闭时只检测
+                await scheduler_ref.run_ip_check()
             except BusyError:
                 pass
 

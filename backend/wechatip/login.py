@@ -164,6 +164,7 @@ class LoginManager:
             await self._on_logged_in()
             return self.to_public()
         self._state = "qr_pending"
+        self._expires_at = self.now() + self.settings.login_qr_ttl
         self._message = "正在确认登录状态…"
         self._spawn_poll()
         return self.to_public()
@@ -276,6 +277,8 @@ class LoginManager:
                 if await self._captcha_visible(page):
                     self._state = "need_captcha"
                     self._qr_image = None
+                    # 等待短信验证码期间不按二维码 TTL 计时，避免用户输验证码时被判过期
+                    self._expires_at = None
                     self._message = "需要短信验证：请输入企业微信发送的验证码"
                     return
                 if self._expires_at is not None and self.now() >= self._expires_at:

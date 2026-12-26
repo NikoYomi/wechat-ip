@@ -277,7 +277,11 @@ class Scheduler:
             if detection is None:
                 return payload
             do_auto = self.auto_update if auto_update is None else auto_update
-            if do_auto and self._needs_sync(detection.ips):
+            if (
+                do_auto
+                and self._needs_sync(detection.ips)
+                and self.db.get_kv("session_status") != "expired"
+            ):
                 enabled_apps = [a for a in self.db.list_apps() if a.enabled]
                 if enabled_apps:
                     update_result = await self._run_update_locked(detection.ips, payload["ip_text"])
@@ -310,14 +314,25 @@ class Scheduler:
             self.db.add_event("warning", "update", msg, ts=ts)
             return {"ok": False, "message": msg, "results": [], "session_expired": False}
 
+        if self.db.get_kv("session_status") == "expired":
+            # 已确认登录失效：不必再启动浏览器，等用户重新扫码后自动恢复
+            return {
+                "ok": False,
+                "message": "登录已失效，请重新扫码登录",
+                "results": [],
+                "session_expired": True,
+            }
+
         if self.automation.session.load() is None:
             ts = self.now()
             msg = "尚未登录企业微信管理后台，请先扫码登录"
-            if self.db.get_kv("session_status") != "expired":
+            prev = self.db.get_kv("session_status")
+            if prev != "none":
                 self.db.set_kv("session_status", "none")
+                if prev != "expired":
+                    self.db.add_event("warning", "update", msg, ts=ts)
             self.db.set_kv("last_update_at", ts)
             self.db.set_kv("last_update_ok", False)
-            self.db.add_event("warning", "update", msg, ts=ts)
             return {"ok": False, "message": msg, "results": [], "session_expired": False}
 
         results: list[dict] = []

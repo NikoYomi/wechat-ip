@@ -203,6 +203,48 @@ class TestUpdateAll:
         assert "检测失败" in result["message"]
         assert env.automation.update_calls == []
 
+    async def test_no_session_warns_only_once(self, tmp_path):
+        env = make_scheduler(tmp_path, session_exists=False)
+        await env.scheduler.run_update_all()
+        await env.scheduler.run_update_all()
+        await env.scheduler.run_ip_check()
+        warnings = [e for e in env.db.list_events(limit=50) if "尚未登录" in e["message"]]
+        assert len(warnings) == 1
+
+    async def test_expired_session_skips_auto_update_and_manual_reports(self, tmp_path):
+        env = make_scheduler(tmp_path)
+        env.db.set_kv("session_status", "expired")
+
+        auto_result = await env.scheduler.run_ip_check()
+        assert auto_result["ok"] is True  # 检测本身成功，但不同步
+        assert env.automation.update_calls == []
+
+        manual = await env.scheduler.run_update_all()
+        assert manual["ok"] is False
+        assert manual["session_expired"] is True
+        assert "登录已失效" in manual["message"]
+        assert env.automation.update_calls == []
+
+        # 反复自动检测不会刷出重复的过期/失败事件
+        await env.scheduler.run_ip_check()
+        await env.scheduler.run_ip_check()
+        expired_events = [
+            e
+            for e in env.db.list_events(limit=200)
+            if "登录已失效" in e["message"] or "尚未登录" in e["message"]
+        ]
+        assert expired_events == []
+
+    async def test_expired_session_auto_update_resumes_after_relogin(self, tmp_path):
+        env = make_scheduler(tmp_path)
+        env.db.set_kv("session_status", "expired")
+        await env.scheduler.run_ip_check()
+        assert env.automation.update_calls == []
+        env.db.set_kv("session_status", "valid")  # 模拟重新扫码登录成功
+        result = await env.scheduler.run_ip_check()
+        assert result["ok"] is True
+        assert env.automation.update_calls == [("1000002", ["203.0.113.5"])]
+
     async def test_session_expired_during_update_marks_state(self, tmp_path):
         from wechatip.wecom import SessionExpiredError
 
