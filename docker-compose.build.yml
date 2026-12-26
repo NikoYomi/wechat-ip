@@ -1,0 +1,8 @@
+# 可选叠加文件：本地从源码构建镜像（需要访问 npm / PyPI / Playwright CDN，飞牛 NAS 上很慢）。
+# 用法：
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+# 默认的 docker-compose.yml 只声明 image（不包含 build:），所以普通
+# `docker compose pull && docker compose up -d` 以及 NAS 的 compose「构建」动作不会走本地 docker build。
+services:
+  wechatip:
+    build: .

@@ -1,6 +1,6 @@
 [project]
 name = "wechatip"
-version = "0.1.0"
+version = "0.1.1"
 description = "企业微信可信 IP 自动维护工具"
 license = { text = "MIT" }
 authors = [{ name = "NikoYomi" }]

@@ -1,13 +1,13 @@
-# 镜像由 GitHub Actions 构建并推送到 GHCR（.github/workflows/docker-publish.yml）。
-# 在 NAS 上使用 GitHub 构建好的镜像（推荐）：
+# 默认只使用 GitHub Actions 构建并推送到 GHCR 的镜像（不包含 build:，不会触发本地 docker build）。
+# 在 NAS 上使用：
 #   docker compose pull && docker compose up -d
-# 也可以本地从源码构建（需要访问 npm / PyPI / Playwright CDN）：
-#   docker compose up -d --build
+# 如需本地从源码构建（需要访问 npm / PyPI / Playwright CDN，飞牛 NAS 上很慢，不推荐），
+# 请叠加可选文件 docker-compose.build.yml：
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 services:
   wechatip:
     # 默认使用 GitHub Actions 构建的 GHCR 镜像；可用 WECHATIP_IMAGE 覆盖（如国内镜像源）
     image: ${WECHATIP_IMAGE:-ghcr.io/nikoyomi/wechat-ip:latest}
-    build: .
     container_name: wechatip
     restart: unless-stopped
     ports:
@@ -40,6 +40,9 @@ services:
       # WECHATIP_WECOM_API_ORIGIN: "https://qyapi.weixin.qq.com"
       # ---- 版本检查 ----
       # WECHATIP_UPDATE_URL: "NikoYomi/wechat-ip" # 检查更新的仓库（owner/repo 或完整 releases/latest API 地址）
+      # WECHATIP_GITHUB_TOKEN: ""                # 可选：私有仓库读取 Release 的 GitHub Token（只用于请求，不会回显/记日志）
+      # WECHATIP_GHCR_API_ORIGIN: "https://ghcr.io"          # 私有仓库无 token 时回退查询镜像标签的 GHCR API 基址
+      # WECHATIP_GHCR_REPOSITORY: "nikoyomi/wechat-ip"       # 回退查询的 GHCR 镜像仓库
       # WECHATIP_VERSION: ""                     # 覆盖版本号（镜像默认取 pyproject / CI 注入的版本）
     # Docker 默认 /dev/shm 只有 64MB，Chromium 需要更大空间
     shm_size: "256m"

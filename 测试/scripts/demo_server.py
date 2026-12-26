@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT / "测试" / "backend"))
 import uvicorn  # noqa: E402
 
 from fakes import FakeAutomation, FakeDetector, ok_detection  # noqa: E402
+from mock_ghcr_server import MockGhcrServer, MockGhcrState  # noqa: E402
 from mock_github_server import MockGitHubServer, MockGitHubState  # noqa: E402
 from mock_wecom_api import MockWecomApiServer, MockWecomApiState  # noqa: E402
 from wechatip.config import Settings  # noqa: E402
@@ -248,7 +249,7 @@ def main() -> None:
     scene = os.environ.get("DEMO_SCENE", "qr")
     session_expired = os.environ.get("DEMO_SESSION", "valid") == "expired"
     notify_enabled = os.environ.get("DEMO_NOTIFY", "0") == "1"
-    update_demo = os.environ.get("DEMO_UPDATE", "0") == "1"
+    update_mode = os.environ.get("DEMO_UPDATE", "0")  # "0" | "1"(GitHub 有新版本) | "ghcr"(私有仓库回退 GHCR)
     port = int(os.environ.get("DEMO_PORT", "8799"))
     host = os.environ.get("DEMO_HOST", "127.0.0.1")
     data_dir = ROOT / "测试" / "tmp" / "demo-data" / f"{scene}-{'expired' if session_expired else 'valid'}"
@@ -259,8 +260,8 @@ def main() -> None:
     api_state = MockWecomApiState()
     api_server = MockWecomApiServer(api_state).start()
 
-    # 假的 GitHub Releases API：版本检查走本地 mock，不访问外网
-    if update_demo:
+    # 假的 GitHub Releases API + 假的 GHCR API：版本检查走本地 mock，不访问外网
+    if update_mode == "1":
         github_state = MockGitHubState(
             release={
                 "tag_name": "v9.9.9",
@@ -269,16 +270,23 @@ def main() -> None:
                 "body": "## 更新内容\n- 新增企业微信通知\n- 新增版本检查\n- 其他问题修复",
             }
         )
+        ghcr_state = MockGhcrState(tags=["latest", "sha-abc1234", "0.1.1"])
+    elif update_mode == "ghcr":
+        # 私有仓库：匿名 GitHub API 404 → 回退到公开 GHCR 标签（无 Release 说明/发布时间）
+        github_state = MockGitHubState(status=404)
+        ghcr_state = MockGhcrState(tags=["latest", "sha-abc1234", "0.1.1", "v0.2.0"])
     else:
         github_state = MockGitHubState(
             release={
-                "tag_name": "v0.1.0",
-                "html_url": "https://github.com/NikoYomi/wechat-ip/releases/tag/v0.1.0",
+                "tag_name": "v0.1.1",
+                "html_url": "https://github.com/NikoYomi/wechat-ip/releases/tag/v0.1.1",
                 "published_at": "2026-12-26T10:00:00Z",
-                "body": "初始版本",
+                "body": "当前版本",
             }
         )
+        ghcr_state = MockGhcrState(tags=["latest", "sha-abc1234", "0.1.1"])
     github_server = MockGitHubServer(github_state).start()
+    ghcr_server = MockGhcrServer(ghcr_state).start()
 
     settings = Settings(
         data_dir=data_dir,
@@ -290,6 +298,7 @@ def main() -> None:
         keepalive_interval=300,
         wecom_api_origin=api_server.origin,
         update_url=github_server.release_url,
+        ghcr_api_origin=ghcr_server.origin,
     )
     seed(settings, session_expired=session_expired, notify_enabled=notify_enabled)
 
@@ -311,6 +320,7 @@ def main() -> None:
     finally:
         api_server.close()
         github_server.close()
+        ghcr_server.close()
 
 
 if __name__ == "__main__":

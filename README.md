@@ -11,7 +11,7 @@
 
 > 替代 MoviePilot 插件 DynamicWeChat：不再需要反复人工扫码，登录失效会在页面上显著提示（并可通过企业微信应用消息推送二维码）；所有静态资源本地化，单容器部署；支持版本检查与 GitHub Actions 自动构建 GHCR 镜像。
 
-当前版本：**v0.1.0**（版本号单一来源为 `pyproject.toml`，见「版本检查与更新」）。
+当前版本：**v0.1.1**（版本号单一来源为 `pyproject.toml`，见「版本检查与更新」）。
 
 <p align="center">
   <img src="测试/screenshots/01-dashboard-dark.png" alt="总览（暗色）" width="49%" />
@@ -36,7 +36,7 @@
 - **多应用管理**：支持粘贴完整应用管理页地址（`...#apps/modApiApp/1000002`）或纯应用 ID（`1000002`）自动规范化；可添加、启用/停用、删除。
 - **手动操作**：「立即检测 IP」「立即更新可信 IP」「刷新二维码」「退出登录」；手动与定时任务互斥，冲突返回 409，不会并发打架。
 - **企业微信登录失效通知**：配置企业微信自建应用的 corpid / AgentId / Secret / 接收人后，一旦检测到未登录或 Cookie 失效，自动启动扫码登录流程，把该次登录二维码（图片消息）和文字提示（带 `?login=1` 网页链接）**直接推送到企业微信**；二维码过期自动重新生成并再次推送（默认最多连续 5 次、最小间隔 30 秒，可配）；扫码后需要短信验证码会推送提醒；登录成功会推送「已恢复保活」。Secret 只写不读，任何接口/页面都不回显。详见[企业微信登录失效通知](#企业微信登录失效通知)。
-- **版本检查 / 检查更新**：总览等页面在有新版本时显示「发现新版本 vX」提示（当前版本 → 最新版本、发布时间、Release 说明、前往 GitHub 查看），支持「忽略此版本」（localStorage）与「本次不再提醒」（sessionStorage）；「设置 → 关于与版本」可显示当前版本并手动检查更新。检查失败不打扰正常使用。详见[版本检查与更新](#版本检查与更新)。
+- **版本检查 / 检查更新**：总览等页面在有新版本时显示「发现新版本 vX」提示（当前版本 → 最新版本、发布时间、Release 说明、前往 GitHub 查看），支持「忽略此版本」（localStorage）与「本次不再提醒」（sessionStorage）；「设置 → 关于与版本」可显示当前版本并手动检查更新。检查失败不打扰正常使用。**仓库为 Private 时**：可用 `WECHATIP_GITHUB_TOKEN` 读取 GitHub Release；未配置 token 且匿名 GitHub API 返回 404 时，自动回退到公开的 GHCR 镜像标签列表（`ghcr.io/v2/<repo>/tags/list`）判定最新版本（无 Release 说明/发布时间）。详见[版本检查与更新](#版本检查与更新)。
 - **事件日志**：记录登录、IP 检测、可信 IP 更新、企业微信通知、系统设置等事件（保留最近 500 条），前端可按级别筛选。
 - **精致前端**：深色（默认）/亮色双主题、响应式（手机 / 平板 / 桌面）、键盘可达、可见焦点环、`prefers-reduced-motion` 降级、无任何外部 CDN（图标内联 SVG，拉丁字体本地打包，中文走系统字体栈）。
 - **轻量部署**：单个 Docker 容器，后端 FastAPI + SQLite（标准库 sqlite3）+ 单个复用的无头 Chromium（仅 `chromium-headless-shell`），前端构建为 400KB 左右的静态资源由后端托管；GitHub Actions 自动构建并推送 GHCR 镜像（`ghcr.io/nikoyomi/wechat-ip`），NAS 上 `docker compose pull && docker compose up -d` 即可升级。
@@ -54,7 +54,7 @@ FastAPI（uvicorn，端口 8723）
   ├── login.py        扫码登录状态机：qr_pending → need_captcha ↔ … → success / expired
   ├── wecom.py        Playwright 自动化：校验会话、保活、更新并回读确认可信 IP
   ├── notify.py       企业微信应用消息：配置校验（Secret 只写不读）+ WeCom API 客户端（httpx）+ 登录失效通知协调器
-  ├── version.py      版本号（pyproject / WECHATIP_VERSION）+ GitHub Releases 检查（5 分钟成功缓存 / 1 分钟失败缓存）
+  ├── version.py      版本号（pyproject / WECHATIP_VERSION）+ GitHub Releases 检查（可选 token；私有仓库 404 回退 GHCR 镜像标签；5 分钟成功缓存 / 1 分钟失败缓存）
   ├── browser.py      单个 Chromium 实例懒启动、跨任务复用，任务间用独立 BrowserContext 隔离
   ├── ip_service.py   纯逻辑：IPv4 解析、可信 IP 合并/淘汰、多源交叉验证
   ├── session.py      会话文件原子写（0600），cookie 只存在这里
@@ -128,18 +128,28 @@ FastAPI（uvicorn，端口 8723）
 ## 版本检查与更新
 
 - **当前版本号**：单一来源是 `pyproject.toml` 的 `version`（读取安装后的包元数据），可用环境变量 `WECHATIP_VERSION` 覆盖（Docker 构建时由 CI 通过 `--build-arg APP_VERSION=...` 注入）。前端侧边栏底部、「设置 → 关于与版本」都会显示当前版本。
-- **后端接口**：`GET /api/version`（支持 `?force=1` 强制刷新）请求 `https://api.github.com/repos/NikoYomi/wechat-ip/releases/latest`（`Accept: application/vnd.github+json`，`User-Agent: wechatip/<当前版本>`），返回：
+- **后端接口**：`GET /api/version`（支持 `?force=1` 强制刷新）默认请求 `https://api.github.com/repos/NikoYomi/wechat-ip/releases/latest`（`Accept: application/vnd.github+json`，`User-Agent: wechatip/<当前版本>`），返回：
   ```json
-  {"current":"0.1.0","latest":"0.2.0","has_update":true,"release_url":"https://github.com/NikoYomi/wechat-ip/releases/tag/v0.2.0","published_at":"...","release_notes":"...","checked_at":1798295507,"error":""}
+  {"current":"0.1.1","latest":"0.2.0","has_update":true,"release_url":"https://github.com/NikoYomi/wechat-ip/releases/tag/v0.2.0","published_at":"...","release_notes":"...","checked_at":1798295507,"error":""}
   ```
   - 成功缓存 **5 分钟**，失败缓存 **1 分钟**；`force=1` 绕过缓存；
   - 语义化版本比较（忽略 `v` 前缀与 `-rc1`/`+build` 后缀，按 `x.y.z` 数字段逐位比较）；
   - Release 说明超过 6000 字会截断并追加 `…`；
-  - GitHub 404、限流（403）、超时、网络错误、非法 JSON 等一律以中文 `error` 字段返回（HTTP 200），**不会 500**；
+  - GitHub 401/404/限流（403）、超时、网络错误、非法 JSON 等一律以中文 `error` 字段返回（HTTP 200），**不会 500**；
   - 仓库地址可用 `WECHATIP_UPDATE_URL` 覆盖（`owner/repo` 或完整 `releases/latest` API 地址；测试用本地 mock 服务器）。
+- **私有仓库（Private）下的行为**：
+  - 可选环境变量 **`WECHATIP_GITHUB_TOKEN`**（GitHub Token，仅需读取 Releases/仓库内容的权限）：存在时请求 GitHub API 带 `Authorization: Bearer <token>`；该 Token 只用于请求头，**不会出现在任何 API 响应、页面、事件日志或错误信息里**（`/api/settings`、`/api/status` 均不返回）。
+  - **未配置 token 且 GitHub API 返回 404**（私有仓库匿名不可见）时，自动回退到公开的 GHCR 镜像标签列表判定最新版本：
+    1. `GET {GHCR基址}/token?service=ghcr.io&scope=repository:<repo>:pull` 匿名获取令牌（内存缓存，到期前自动刷新；遇到 401 自动刷新并重试一次）；
+    2. `GET {GHCR基址}/v2/<repo>/tags/list`（`Authorization: Bearer <token>`）；
+    3. 从 tags 里筛出形如 `x.y.z` 或 `vx.y.z` 的版本号（`latest`、`sha-<哈希>`、`0.2` 等忽略），取语义版本最大者作为 `latest`；`has_update = latest > current`；
+    4. 此时 `release_url` 为 `https://github.com/NikoYomi/wechat-ip/releases`（Releases 页），`release_notes` / `published_at` 为空、`error` 为空；
+    5. GHCR 令牌/标签接口失败、没有可识别版本标签、网络错误等，才以中文 `error` 返回。
+  - 配置了 token 但 GitHub 仍返回 401/404 时不回退 GHCR（直接给出中文错误说明 Token 无效/无权限/未发布 Release）。
+  - GHCR 回退相关环境变量：`WECHATIP_GHCR_API_ORIGIN`（默认 `https://ghcr.io`，可指向镜像/本地 mock）、`WECHATIP_GHCR_REPOSITORY`（默认 `nikoyomi/wechat-ip`）。CI 推送的 tag 同时包含 `0.1.1` 与 `v0.1.1`，正好可被识别；GitHub Release 仍然建议创建（用于展示更新说明，且 token 模式/公开仓库走 Release API）。
 - **前端行为**：
-  - 页面加载时自动检查一次（静默失败，不打扰使用）；有更新时在页面顶部显示「发现新版本 vX」横幅：当前版本 → 最新版本、发布时间、Release 说明（可滚动）、「前往 GitHub 查看 Release」按钮；可点「忽略此版本」（写入 `localStorage`，只在版本号变化时重新提示）或「本次不再提醒」（写入 `sessionStorage`，关闭标签页后恢复提醒）。
-  - 「设置 → 关于与版本」：显示当前版本、项目主页/Releases 链接、「检查更新」按钮及结果（已是最新版本 / 发现新版本 + Release 链接 / 失败原因可重试）。
+  - 页面加载时自动检查一次（静默失败，不打扰使用）；有更新时在页面顶部显示「发现新版本 vX」横幅：当前版本 → 最新版本、发布时间、Release 说明（有内容时才显示可滚动区块，GHCR 回退等无说明场景正常显示不报错）、「前往 GitHub 查看 Release」按钮；可点「忽略此版本」（写入 `localStorage`，只在版本号变化时重新提示）或「本次不再提醒」（写入 `sessionStorage`，关闭标签页后恢复提醒）。
+  - 「设置 → 关于与版本」：显示当前版本、项目主页/Releases 链接、「检查更新」按钮及结果（已是最新版本 / 发现新版本 + Release 链接 / 失败原因可重试）；无 Release 说明/发布时间时该区块同样正常显示。
 
 ---
 
@@ -151,12 +161,12 @@ FastAPI（uvicorn，端口 8723）
    - 校验 tag 版本与 `pyproject.toml` 一致（不一致直接失败，避免版本混乱）；
    - 用 buildx 构建 `linux/amd64` 镜像并推送到 **`ghcr.io/nikoyomi/wechat-ip`**，标签包括：`latest`、`sha-<短哈希>`，tag 推送时额外有 `0.2.0`、`v0.2.0`、`0.2`；使用 GitHub Actions 缓存（`type=gha`）；
    - `push` 到 `main`（非 tag）也会构建并更新 `latest` 与 `sha-<短哈希>`；支持手动 `workflow_dispatch`。
-4. 在 GitHub 上基于该 tag **创建 Release** 并填写说明——`/api/version` 读取的 `releases/latest` 就是它，填写后旧版本实例即可检测到「发现新版本」。
-5. NAS 升级：`docker compose pull && docker compose up -d`。
+4. 在 GitHub 上基于该 tag **创建 Release** 并填写说明（推荐）——公开仓库/配置了 `WECHATIP_GITHUB_TOKEN` 时 `/api/version` 读取的 `releases/latest` 就是它，旧版本实例即可看到「发现新版本」与更新说明。**即使不创建 Release**，私有仓库（匿名 GitHub API 404）也会回退到公开 GHCR 镜像标签，CI 推送的 `0.1.1`/`v0.1.1` 已足够让旧版本检测到新版本（只是没有 Release 说明/发布时间）。
+5. NAS 升级：`docker compose pull && docker compose up -d`（默认 compose 只用 GHCR 镜像，不会本地构建）。
 
 其他工作流：`.github/workflows/ci.yml` 在 push 到 main / PR 时运行后端 `uv run pytest -v`（含本地假站点/假 API 的 Playwright 端到端）与前端 `npm test` + `npm run build`。
 
-> 首次推送后如果 GHCR package 默认是私有的，请在 GitHub 仓库的 Packages 设置里把 `wechat-ip` 设为 Public（或让 NAS 先 `docker login ghcr.io`）。
+> GHCR package 现已由工作流在推送后自动设为 Public（匿名可拉取/可读标签，版本检查的 GHCR 回退依赖这一点）；若你 fork 或改名，请同步修改 workflow 里的公开步骤与 `WECHATIP_GHCR_REPOSITORY`。
 
 ---
 
@@ -164,19 +174,22 @@ FastAPI（uvicorn，端口 8723）
 
 > 需要 NAS/服务器上有 Docker 与 Docker Compose v2。
 
+默认 `docker-compose.yml` **只声明 GHCR 镜像、不包含 `build:`**，所以在飞牛 NAS 的 Compose 界面点「构建」/普通 `docker compose up -d` 都只会拉取/使用镜像，不会触发很慢的本地 `docker build`。
+
 ```bash
-# 方式一（推荐）：直接拉取 GitHub Actions 构建好的 GHCR 镜像
+# 默认用法（推荐）：拉取 GitHub Actions 构建好的 GHCR 镜像并启动
 docker compose pull
 docker compose up -d
 
-# 方式二：本地从源码构建（需要访问 npm / PyPI / Playwright CDN）
-docker compose up -d --build
+# 可选：本地从源码构建（需要访问 npm / PyPI / Playwright CDN，NAS 上较慢）
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 # 查看日志（确认启动成功）
 docker compose logs -f wechatip
 ```
 
-`docker-compose.yml` 的 `image` 为 `ghcr.io/nikoyomi/wechat-ip:latest`（可用环境变量 `WECHATIP_IMAGE` 覆盖，例如国内访问 ghcr.io 慢时可设 `WECHATIP_IMAGE=ghcr.nju.edu.cn/nikoyomi/wechat-ip:latest` 或写进 `.env`），同时保留 `build: .` 作为本地构建后备：执行过 `docker compose pull` 后 `up -d` 会直接使用拉取到的镜像；修改源码后想本地重建再用 `docker compose up -d --build`。
+- 镜像：`${WECHATIP_IMAGE:-ghcr.io/nikoyomi/wechat-ip:latest}`，可用环境变量 `WECHATIP_IMAGE` 覆盖（例如国内访问 ghcr.io 慢时可设为 `ghcr.nju.edu.cn/nikoyomi/wechat-ip:latest`，或写进 `.env`）。
+- 本地构建的 `build: .` 放在可选叠加文件 `docker-compose.build.yml`，与基础文件一起使用时仍写入/使用同一个 `image` 标签。
 
 启动后访问：**`http://<NAS_IP>:8723`**
 
@@ -197,7 +210,7 @@ docker compose logs -f wechatip
 ```bash
 docker compose down                     # 停止（data/ 保留）
 docker compose pull && docker compose up -d   # 拉取新版 GHCR 镜像并启动
-docker compose up -d --build            # 或本地重新构建
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build  # 或本地重新构建
 ```
 
 **数据备份**：只需备份 `./data` 目录（包含会话，属于敏感数据，注意权限）。**重置登录**：页面点「退出登录」，或停止容器后删除 `./data/session.json`。
@@ -224,7 +237,7 @@ docker compose up -d --build            # 或本地重新构建
 | `WECHATIP_USER_AGENT` | 桌面版 Chrome UA | 浏览器 User-Agent |
 | `WECHATIP_WECOM_ORIGIN` | `https://work.weixin.qq.com` | 企业微信管理后台源地址（测试时可指向本地假站点） |
 | `WECHATIP_BROWSER_EXECUTABLE` | 空 | 指定使用系统 Chrome/Chromium 可执行文件（否则用 Playwright 下载的 headless shell） |
-| `WECHATIP_STATIC_DIR` | `<项目>/web/dist` | 前端构建产物目录 |
+| `WECHATIP_STATIC_DIR` | 自动探测（源码 `<项目>/web/dist` → 容器 `/app/web/dist` → 当前目录） | 前端构建产物目录；Dockerfile 已显式设为 `/app/web/dist` |
 | `TZ` | `Asia/Shanghai` | 容器时区（事件时间在前端按浏览器本地时区显示） |
 | `WECHATIP_WECOM_API_ORIGIN` | `https://qyapi.weixin.qq.com` | 企业微信应用消息 API 基址（测试时指向本地 mock） |
 | `WECHATIP_NOTIFY_ENABLED` | `0` | 是否启用登录失效通知（`1`/`0`）；页面保存的通知配置优先 |
@@ -236,6 +249,9 @@ docker compose up -d --build            # 或本地重新构建
 | `WECHATIP_NOTIFY_MAX_PUSHES` | `5` | 一次失效事件最多连续推送二维码次数（1–20） |
 | `WECHATIP_NOTIFY_MIN_INTERVAL` | `30` | 两次推送二维码的最小间隔秒数（0–3600） |
 | `WECHATIP_UPDATE_URL` | 空（= `NikoYomi/wechat-ip`） | 检查更新的仓库：`owner/repo` 或完整的 `releases/latest` API 地址 |
+| `WECHATIP_GITHUB_TOKEN` | 空 | 可选 GitHub Token：私有仓库读取 Release 时带 `Authorization: Bearer`；绝不回显/记日志 |
+| `WECHATIP_GHCR_API_ORIGIN` | `https://ghcr.io` | 私有仓库无 token 时回退查询镜像标签的 GHCR API 基址（可指向 mock/镜像） |
+| `WECHATIP_GHCR_REPOSITORY` | `nikoyomi/wechat-ip` | 回退查询的 GHCR 镜像仓库（`owner/name`） |
 | `WECHATIP_VERSION` | 空（= `pyproject.toml` 版本） | 覆盖当前版本号（Docker 构建时由 CI 注入 tag 版本） |
 
 页面「设置」中修改的检测/保活间隔、自动更新开关与企业微信通知配置会保存到 SQLite（`kv` 表的 `settings` / `notify_settings`），优先级高于环境变量；`WECHATIP_TRUSTED_IP_LIMIT`、`WECHATIP_NOTIFY_MAX_PUSHES` 等其余项仅由环境变量控制。通知配置里如果留空（如未填站点地址、Secret 输入框为空），分别表示自动取访问地址 / 保持原 Secret 不变。
@@ -265,7 +281,7 @@ cd web && npm run build
 ### 测试
 
 ```bash
-# 后端测试（232 项：IP 逻辑、应用 ID 规范化、存储、调度器、API、通知、版本检查，
+# 后端测试（266 项：IP 逻辑、应用 ID 规范化、存储、调度器、API、通知、版本检查（含私有仓库 GHCR 回退）、容器路径与 Compose 拆分校验，
 # 以及针对本地假企业微信后台 / 假企业微信消息 API / 假 GitHub API 的真实 Playwright 端到端测试）
 uv run pytest -v
 
@@ -285,7 +301,7 @@ cd web && npx tsc --noEmit
 
 测试与演示相关文件全部在 `测试/` 目录：
 
-- `测试/backend/`：pytest 测试、内存替身（`fakes.py`）、本地假企业微信后台（`mock_wecom.py`，可 `python3 测试/backend/mock_wecom.py 8899` 单独启动）、本地假企业微信消息 API（`mock_wecom_api.py`，gettoken / message/send / media/upload，可注入 errcode 故障）、本地假 GitHub Releases API（`mock_github_server.py`）；
+- `测试/backend/`：pytest 测试、内存替身（`fakes.py`）、本地假企业微信后台（`mock_wecom.py`，可 `python3 测试/backend/mock_wecom.py 8899` 单独启动）、本地假企业微信消息 API（`mock_wecom_api.py`，gettoken / message/send / media/upload，可注入 errcode 故障）、本地假 GitHub Releases API（`mock_github_server.py`）、本地假 GHCR API（`mock_ghcr_server.py`：匿名 token + 镜像标签 + 故障注入）；
 - `测试/web/`：Vitest 测试（格式化函数、`version.ts` 的忽略/稍后提醒逻辑）；
 - `测试/scripts/`：本地演示服务（`demo_server.py`）与界面冒烟/截图脚本（`ui_smoke.py`），使用假的企业微信自动化、假 IP 检测器、假企业微信消息 API 与假 GitHub API，**不会访问真实企业微信或外网**；
 - `测试/screenshots/`：界面截图（见下方「界面截图」）。
@@ -297,6 +313,7 @@ cd web && npx tsc --noEmit
 ## 安全与隐私
 
 - **Cookie 只保存在服务端** `data/session.json`（权限 `0600`），不进入 SQLite、不进入事件日志、不出现在任何 API 响应中；页面上只展示会话状态与时间。
+- **GitHub Token（`WECHATIP_GITHUB_TOKEN`）只来自环境变量**，不写入 SQLite、不通过任何接口返回（`/api/settings`、`/api/status` 均无此字段），只作为请求 GitHub API 的 `Authorization` 头；错误信息与事件日志不包含它。
 - **通知设置里的应用 Secret 只写不读**：保存在本地 SQLite（`data/wechatip.db` 的 `kv` 表），任何 API 响应只返回 `has_secret` 布尔值；页面输入框不回显、事件日志不记录；调用企业微信 API 失败时的错误信息不含 Secret / access_token / 含查询串的 URL；`httpx` 的 INFO 访问日志被压到 WARNING，避免 Secret 出现在容器日志。与 `session.json` 一样，`data/` 目录属于敏感数据，备份/分享前请注意。
 - 事件日志与 Python 日志不记录 Cookie/Token；异常消息会截断后再展示。
 - `data/` 与测试临时产物已加入 `.gitignore`，不会被提交。
@@ -318,7 +335,7 @@ cd web && npx tsc --noEmit
 7. **保活效果**：企业微信实际会话时长与保活间隔的匹配情况——观察「上次保活」是否持续推进、会话是否长期保持有效；若仍经常过期，可把保活间隔调小（如 120 秒）。
 8. **附加风控**：如果扫码后出现滑块、人脸等无法自动处理的验证，页面会停留在登录中或提示超时，此时请在浏览器中手动完成一次登录（或把 `WECHATIP_HEADLESS=0` 排查）。
 9. **企业微信通知的真实 API**：首次在「设置 → 企业微信通知」填入真实 corpid / AgentId / Secret / 接收人并保存后点「发送测试消息」，确认能收到文本（若报 60020，先在管理后台把 NAS 公网 IP 加入该应用的「企业可信IP」）；触发一次真实登录失效（例如手动让会话过期或重启后换掉会话），确认能收到 textcard + 二维码图片消息，且在手机企业微信里扫码后网页弹窗能复用同一状态输入短信验证码、成功后收到「重新登录成功」通知。本地开发仅用 `mock_wecom_api.py` 等价验证过协议与流程。
-10. **版本检查**：仓库在 GitHub 上创建第一个 Release（tag `v*`）后，点击「设置 → 关于与版本 → 检查更新」，确认能读到真实 `releases/latest`（匿名调用 GitHub API 有限流，属正常现象）；本地测试用 `mock_github_server.py` 验证了成功/404/限流/超时/缓存/截断等分支。
+10. **版本检查**：公开仓库/配置 `WECHATIP_GITHUB_TOKEN` 时走 GitHub `releases/latest`；私有仓库匿名 404 时回退 GHCR 标签列表（`ghcr.io/v2/nikoyomi/wechat-ip/tags/list`）。推新版本 tag 并在 NAS 拉新镜像后，旧容器点「设置 → 关于与版本 → 检查更新」应看到「发现新版本」（无 Release 说明）；本地测试用 `mock_github_server.py` + `mock_ghcr_server.py` 覆盖了成功/404/401/限流/超时/缓存/token 缓存与 401 刷新/截断等分支，真实 GHCR/GitHub 端点仍需首次发版后确认。
 
 如果真实页面与选择器不符，日志事件里会出现「未找到「企业可信IP」的配置入口」或「登录页面未找到二维码」等明确提示，选择器集中在 `backend/wechatip/wecom.py` 与 `login.py` 顶部常量，便于更新。
 
@@ -328,7 +345,7 @@ cd web && npx tsc --noEmit
 
 - 单账号：只维护一个企业微信管理员账号的会话。
 - **企业微信通知**：短信验证码仍需回到网页输入（应用消息无法完成网页二次验证，通知会在该状态给出网页链接）；一次失效事件连续推送二维码达上限（默认 5 次）或登录二维码多次生成失败后会暂停自动推送，直到登录成功、重新保存通知设置或重启服务；主动「退出登录」后静默直到下次登录成功；调用企业微信 API 的服务器公网 IP 需在该应用的「企业可信IP」白名单中（否则 errcode 60020）；二维码以图片消息发送（`media/upload` 得到的 media_id 有效期约 3 天，仅用于当次推送）。
-- **版本检查**：依赖 GitHub Releases API（匿名访问有每小时 60 次的限流，命中后显示中文错误并缓存 1 分钟）；未发布 Release 时返回 404 提示；版本比较只按 `x.y.z` 数字段（忽略 `v` 前缀与预发布后缀）；Release 说明超过 6000 字会截断。
+- **版本检查**：公开仓库/配置 token 时依赖 GitHub Releases API（匿名访问有每小时 60 次的限流，命中后显示中文错误并缓存 1 分钟）；私有仓库未配置 token 且 GitHub 404 时回退 GHCR 镜像标签——只能识别严格的 `x.y.z` / `vx.y.z` 标签（`latest`、`sha-*`、`1.2`、`1.2.3-rc1` 等忽略），且没有 Release 说明/发布时间，`release_url` 指向 Releases 页；GHCR 标签列表未分页（当前镜像标签远少于 100 个，超过时需改用 token 模式）；版本比较只按 `x.y.z` 数字段（忽略 `v` 前缀与预发布后缀）；Release 说明超过 6000 字会截断。
 - 不自动处理超出短信验证码之外的风控（滑块、人脸等）。
 - 浏览器自动化依赖企业微信管理后台当前页面结构；后台改版可能导致选择器失效（见上节）。
 - 每个应用依次串行更新（避免并发触发风控），应用很多时一轮更新时间会相应变长。
@@ -343,6 +360,9 @@ cd web && npx tsc --noEmit
 - **「发送测试消息」失败**：常见原因——`40013/40001`（corpid 或 Secret 填错）、`60020`（服务器公网 IP 不在该应用的「企业可信IP」白名单里，请先在管理后台手动加上 NAS 的公网 IP）、`81013`（接收人无效，检查 touser 成员账号或直接用 `@all`）、`40056`（AgentId 填错）。错误信息（含 errcode）会显示在按钮下方并记入事件日志。
 - **收不到登录失效通知**：确认通知已启用且配置完整（设置页右上角状态应为「已启用」）、没有点过「退出登录」（退出后静默到下次登录成功，或重新保存通知设置）、看「事件日志」里是否有「检测到登录失效，已通过企业微信推送登录二维码」或发送失败原因；推送上限（默认 5 次）用完后需重新登录/保存设置/重启。
 - **版本提示一直出现 / 想恢复提醒**：横幅上点「忽略此版本」会永久忽略该版本号（新版本仍会提示）；「本次不再提醒」只在当前浏览器标签页会话内生效。清除浏览器站点数据可重置。
+- **私有仓库（Private）下「检查更新」返回 404**：`0.1.1` 起会自动回退 GHCR 镜像标签（要求 GHCR package 为 Public）；若仍失败，可设置 `WECHATIP_GITHUB_TOKEN`（读取 Releases 权限）走 Release API，或检查 `WECHATIP_GHCR_REPOSITORY` 是否与本仓库一致。
+- **`0.1.0` 容器里打开页面 404 / 显示「前端尚未构建」**：`0.1.1` 已修复（Dockerfile 显式设置 `WECHATIP_STATIC_DIR=/app/web/dist`，且默认路径解析在 pip 安装布局下会兜底 `/app/web/dist` 与 `/app/data`），升级镜像即可。
+- **飞牛 NAS 的 Compose「构建」很慢 / 不想本地构建**：默认 `docker-compose.yml` 已不含 `build:`，只拉 GHCR 镜像；需要本地构建时才叠加 `-f docker-compose.build.yml`。
 - **想换端口**：修改 `docker-compose.yml` 中 `ports` 左侧端口即可（如 `"18723:8723"`）。
 - **查看容器日志**：`docker compose logs -f wechatip`（只有运行日志，不含 Cookie/Secret）。
 - **`docker compose pull` 拉不到镜像（unauthorized / denied）**：GHCR package 首次发布后默认可能是私有的——在 GitHub 仓库的 Packages 设置里把 `wechat-ip` 设为 Public，或在 NAS 上先 `docker login ghcr.io`。
@@ -354,7 +374,7 @@ cd web && npx tsc --noEmit
 
 ```
 WeChatIP/
-├── Dockerfile / docker-compose.yml / .dockerignore
+├── Dockerfile / docker-compose.yml / docker-compose.build.yml / .dockerignore
 ├── LICENSE（MIT） / README.md
 ├── pyproject.toml / uv.lock
 ├── .github/
@@ -389,6 +409,7 @@ WeChatIP/
 | 扫码登录弹窗（二维码 / 短信验证码 / 错误 / 成功 / 过期） | `07-login-qr.png` · `12-login-captcha.png` · `13-login-captcha-error.png` · `14-login-success.png` · `15-login-expired.png` |
 | 登录失效告警（已启用通知 → 自动推送二维码） | `16-dashboard-session-expired.png` |
 | 发现新版本提示 / 关于页检查更新 | `17-update-banner.png` · `18-settings-about-update.png` |
+| 私有仓库回退 GHCR 标签（无 Release 说明） | `19-update-ghcr-no-notes.png` · `20-settings-about-ghcr.png` |
 | 移动端（总览 / 登录弹窗 / 应用管理 / 事件日志） | `08-mobile-dashboard.png` · `09-mobile-login.png` · `10-mobile-apps.png` · `11-mobile-events.png` |
 | 更新 IP 后的总览 | `06-dashboard-after-update.png` |
 
@@ -411,6 +432,9 @@ WeChatIP/
 - **为什么 Secret 只写不读**：通知配置存本地 SQLite，接口只返回 `has_secret`；保存时留空表示保持不变；错误信息与日志不携带 Secret/token/含查询串的 URL。
 - **为什么用 `;` 作为默认分隔符**：旧插件在多出口场景下把 `;` 连接的 IP 写入文本框，说明后台接受该格式；同时支持配置为换行等。
 - **为什么是老实的失败**：保存后必须重新打开弹窗读回并确认所有新 IP 存在，任何一步不满足都判失败并记录原因——宁可提示重试，也不谎报成功；版本检查失败也以中文 `error` 返回而不是 500，前端静默处理不打扰正常使用。
+- **为什么默认 compose 不带 `build:`**：飞牛 NAS 的 Compose「构建」动作会对含 `build:` 的服务做本地 `docker build`（Playwright/Chromium + 前端构建在 NAS 上极慢）；镜像已由 GitHub Actions 构建推送到 GHCR，本地构建拆到可选叠加文件。
+- **为什么版本检查要回退 GHCR**：仓库可以是 Private 而镜像 package 是 Public；GitHub Release 匿名 404 时，公开的 GHCR tag（CI 自动化推送的 `x.y.z`/`vx.y.z`）足以判断有没有新版本，无需用户配 token。
+- **为什么默认路径不依赖安装位置**：pip 安装进 site-packages 后 `__file__` 不再指向 `/app`；默认静态/数据目录按「源码目录 → `/app/...` → 当前目录」探测，同时 Dockerfile 显式设置 `WECHATIP_STATIC_DIR`/`WECHATIP_DATA_DIR` 双保险。
 
 ## 致谢
 

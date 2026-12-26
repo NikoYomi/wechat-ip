@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,10 +12,73 @@ from .ip_service import DEFAULT_IP_SOURCES
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
+# Docker 运行时的工作目录（Dockerfile: WORKDIR /app；前端与数据都放在 /app 下）
+APP_DIR = Path("/app")
+
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+def looks_like_checkout(root: Path) -> bool:
+    """判断目录是否为源码仓库根目录（而不是 pip 安装后的 site-packages 上级目录）。"""
+    return (root / "pyproject.toml").is_file() or (root / "web").is_dir()
+
+
+def default_static_dir(
+    project_root: Path | None = None,
+    *,
+    app_dir: Path = APP_DIR,
+    cwd: Path | None = None,
+) -> Path:
+    """解析默认前端静态目录，不依赖包被安装到哪里。
+
+    依次尝试：源码仓库 `<root>/web/dist`、容器 `/app/web/dist`、当前工作目录
+    `web/dist`。优先选真正存在 `index.html` 的目录，其次第一个存在的目录，
+    都不存在时返回第一个候选。
+
+    这样无论应用是从源码运行（editable/直接 python -m）还是 pip 安装进
+    site-packages 后在容器里运行，都能找到构建好的前端。
+    """
+    roots: list[Path] = []
+    for raw in (
+        project_root if project_root is not None else PROJECT_ROOT,
+        app_dir,
+        cwd if cwd is not None else Path.cwd(),
+    ):
+        root = Path(raw)
+        if root not in roots:
+            roots.append(root)
+    candidates = [root / "web" / "dist" for root in roots]
+    for candidate in candidates:
+        if (candidate / "index.html").is_file():
+            return candidate
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return candidates[0]
+
+
+def default_data_dir(
+    project_root: Path | None = None,
+    *,
+    app_dir: Path = APP_DIR,
+) -> Path:
+    """解析默认数据目录，不依赖包被安装到哪里。
+
+    - 源码仓库：`<root>/data`；
+    - 通过 pip 安装（`PROJECT_ROOT` 变成 site-packages 的上级目录）且存在 `/app`：
+      `/app/data`（容器里的挂载卷）；
+    - 其它情况退回 `<PROJECT_ROOT>/data`。
+    """
+    root = Path(project_root) if project_root is not None else PROJECT_ROOT
+    if looks_like_checkout(root):
+        return root / "data"
+    app = Path(app_dir)
+    if app.is_dir():
+        return app / "data"
+    return root / "data"
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off", ""}
@@ -64,7 +128,7 @@ def _parse_separator(env: Mapping[str, str], name: str, default: str) -> str:
 
 @dataclass
 class Settings:
-    data_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "data")
+    data_dir: Path = field(default_factory=default_data_dir)
     host: str = "0.0.0.0"
     port: int = 8723
     ip_check_interval: int = 180
@@ -78,7 +142,7 @@ class Settings:
     wecom_origin: str = "https://work.weixin.qq.com"
     user_agent: str = DEFAULT_USER_AGENT
     login_qr_ttl: int = 115
-    static_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "web" / "dist")
+    static_dir: Path = field(default_factory=default_static_dir)
     scheduler_enabled: bool = True
     browser_executable: str | None = None
     # 企业微信通知（应用消息 API）
@@ -91,8 +155,11 @@ class Settings:
     notify_base_url: str = ""
     notify_max_qr_pushes: int = 5
     notify_min_interval: int = 30
-    # 版本检查（GitHub Releases）；空表示使用默认仓库的 releases/latest
+    # 版本检查（GitHub Releases / 私有仓库回退 GHCR 镜像标签）；空表示使用默认仓库
     update_url: str = ""
+    github_token: str = ""  # 只用于请求 GitHub API，绝不返回给前端或写入日志/事件
+    ghcr_api_origin: str = "https://ghcr.io"
+    ghcr_repository: str = "nikoyomi/wechat-ip"
 
     @property
     def db_path(self) -> Path:
@@ -106,8 +173,8 @@ class Settings:
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         env = os.environ if env is None else env
 
-        data_dir = Path(env.get("WECHATIP_DATA_DIR") or (PROJECT_ROOT / "data")).expanduser()
-        static_dir = Path(env.get("WECHATIP_STATIC_DIR") or (PROJECT_ROOT / "web" / "dist"))
+        data_dir = Path(env.get("WECHATIP_DATA_DIR") or default_data_dir()).expanduser()
+        static_dir = Path(env.get("WECHATIP_STATIC_DIR") or default_static_dir())
         sources_raw = env.get("WECHATIP_IP_SOURCES")
         if sources_raw is not None and sources_raw.strip() != "":
             ip_sources = [s.strip() for s in sources_raw.split(",") if s.strip()]
@@ -138,6 +205,12 @@ class Settings:
         if not 0 <= notify_min_interval <= 3600:
             raise ValueError("WECHATIP_NOTIFY_MIN_INTERVAL 需在 0–3600 秒之间")
 
+        ghcr_repository = (env.get("WECHATIP_GHCR_REPOSITORY") or "nikoyomi/wechat-ip").strip().strip("/")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", ghcr_repository):
+            raise ValueError(
+                "WECHATIP_GHCR_REPOSITORY 需为 owner/name 形式（如 nikoyomi/wechat-ip）"
+            )
+
         return cls(
             data_dir=data_dir,
             host=env.get("WECHATIP_HOST", "0.0.0.0"),
@@ -166,4 +239,7 @@ class Settings:
             notify_max_qr_pushes=notify_max_pushes,
             notify_min_interval=notify_min_interval,
             update_url=(env.get("WECHATIP_UPDATE_URL") or "").strip(),
+            github_token=(env.get("WECHATIP_GITHUB_TOKEN") or "").strip(),
+            ghcr_api_origin=(env.get("WECHATIP_GHCR_API_ORIGIN") or "https://ghcr.io").rstrip("/"),
+            ghcr_repository=ghcr_repository,
         )

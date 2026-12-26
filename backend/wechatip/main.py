@@ -99,7 +99,11 @@ def create_app(
         )
         scheduler.on_session_invalid = notify.handle_session_invalid
         checker = version_checker or VersionChecker(
-            current_version=get_version(), update_url=settings.update_url or None
+            current_version=get_version(),
+            update_url=settings.update_url or None,
+            github_token=settings.github_token,
+            ghcr_api_origin=settings.ghcr_api_origin,
+            ghcr_repository=settings.ghcr_repository,
         )
 
         app.state.settings = settings

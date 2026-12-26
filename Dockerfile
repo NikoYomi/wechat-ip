@@ -22,6 +22,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DEBIAN_FRONTEND=noninteractive \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     WECHATIP_DATA_DIR=/app/data \
+    WECHATIP_STATIC_DIR=/app/web/dist \
     WECHATIP_VERSION=${APP_VERSION} \
     TZ=Asia/Shanghai
 
@@ -44,6 +45,9 @@ RUN apt-get update \
     && python -m playwright install --with-deps chromium-headless-shell \
     && rm -rf /var/lib/apt/lists/* /root/.cache /tmp/*
 
+# 前端静态资源放到 /app/web/dist（与 config.default_static_dir 的容器候选路径一致）。
+# 注意：pip 把包装进 site-packages 后包的 __file__ 不再指向 /app，因此必须显式设置
+# WECHATIP_STATIC_DIR（上面 ENV 已设）；代码里另有 /app/web/dist 的自动探测兜底。
 COPY --from=web-build /web/dist ./web/dist
 
 RUN mkdir -p /app/data

@@ -48,7 +48,7 @@ async def demo_server(
     port: int,
     session: str = "valid",
     notify: bool = False,
-    update: bool = False,
+    update: "bool | str" = False,
 ):
     env = {
         **os.environ,
@@ -56,7 +56,7 @@ async def demo_server(
         "DEMO_PORT": str(port),
         "DEMO_SESSION": session,
         "DEMO_NOTIFY": "1" if notify else "0",
-        "DEMO_UPDATE": "1" if update else "0",
+        "DEMO_UPDATE": "1" if update is True else (str(update) if update else "0"),
     }
     proc = subprocess.Popen(
         [sys.executable, str(SCRIPTS / "demo_server.py")],
@@ -228,7 +228,7 @@ async def run_main_flow(browser, origin: str) -> None:
     await page.get_by_role("heading", name="设置").wait_for()
     # 关于与版本：mock GitHub 返回 v0.1.0 = 当前版本
     await page.get_by_text("已是最新版本").first.wait_for(timeout=10000)
-    await page.get_by_text("v0.1.0 · 会话仅保存在本机").wait_for()
+    await page.get_by_text("v0.1.1 · 会话仅保存在本机").wait_for()
     await settle(page)
     await shot(page, "05-settings.png")
     await page.get_by_label("IP 检测间隔").select_option("300")
@@ -488,14 +488,14 @@ async def run_update_scene(browser, origin: str) -> None:
     await page.goto(origin + "/", wait_until="networkidle")
     await page.get_by_role("heading", name="总览").wait_for()
     await page.get_by_text("发现新版本 v9.9.9").first.wait_for(timeout=10000)
-    await page.get_by_text("v0.1.0").first.wait_for()
+    await page.get_by_text("v0.1.1").first.wait_for()
     await settle(page, 500)
     await shot(page, "17-update-banner.png")
 
     # 设置 → 关于与版本：显示更新信息与 Release 链接
     await page.locator("aside").get_by_role("button", name="设置").click()
     await page.get_by_role("heading", name="设置").wait_for()
-    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.0）").wait_for()
+    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.1）").wait_for()
     release_link = page.get_by_role("link", name="查看 Release", exact=True)
     assert (
         await release_link.get_attribute("href")
@@ -503,7 +503,7 @@ async def run_update_scene(browser, origin: str) -> None:
     )
     await page.get_by_role("button", name="检查更新").click()
     await page.wait_for_timeout(500)
-    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.0）").wait_for()
+    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.1）").wait_for()
     await settle(page, 200)
     await shot(page, "18-settings-about-update.png")
 
@@ -540,6 +540,52 @@ async def run_update_scene(browser, origin: str) -> None:
     await ctx2.close()
 
 
+async def run_update_ghcr_scene(browser, origin: str) -> None:
+    print("场景：私有仓库回退 GHCR 版本标签（新版本提示无 Release 说明/发布时间）")
+    ctx = await browser.new_context(viewport={"width": 1440, "height": 1000}, locale="zh-CN")
+    page = await ctx.new_page()
+    errors = attach_error_collectors(page)
+
+    await page.goto(origin + "/", wait_until="networkidle")
+    await page.get_by_role("heading", name="总览").wait_for()
+    await page.get_by_text("发现新版本 v0.2.0").first.wait_for(timeout=10000)
+    await page.get_by_text("v0.1.1").first.wait_for()
+    # 回退模式下没有 Release 说明与发布时间，前端仍要正常展示且不报错
+    assert await page.get_by_text("Release 说明").count() == 0
+    assert await page.get_by_text("发布于").count() == 0
+    link = page.get_by_role("link", name="前往 GitHub 查看 Release")
+    assert (
+        await link.get_attribute("href")
+        == "https://github.com/NikoYomi/wechat-ip/releases"
+    )
+    await settle(page, 500)
+    await shot(page, "19-update-ghcr-no-notes.png")
+
+    # 设置 → 关于与版本：无备注也正常显示
+    await page.locator("aside").get_by_role("button", name="设置").click()
+    await page.get_by_role("heading", name="设置").wait_for()
+    await page.get_by_text("发现新版本 v0.2.0（当前 v0.1.1）").wait_for()
+    about_link = page.get_by_role("link", name="查看 Release", exact=True)
+    assert (
+        await about_link.get_attribute("href")
+        == "https://github.com/NikoYomi/wechat-ip/releases"
+    )
+    await settle(page, 300)
+    await shot(page, "20-settings-about-ghcr.png")
+
+    # 忽略此版本同样生效
+    await page.locator("aside").get_by_role("button", name="总览").click()
+    await page.get_by_role("heading", name="总览").wait_for()
+    await page.get_by_role("button", name="忽略此版本").click()
+
+    async def gone() -> bool:
+        return await page.get_by_text("发现新版本 v0.2.0").count() == 0
+
+    await wait_until(gone, message="忽略后横幅消失")
+    assert not errors, f"GHCR 回退更新提示场景出现浏览器错误：{errors}"
+    await ctx.close()
+
+
 async def main() -> int:
     executable = find_browser()
     print(f"浏览器：{executable or 'Playwright 自带 Chromium'}")
@@ -560,6 +606,8 @@ async def main() -> int:
                 await run_expired_session_scene(browser, origin)
             async with demo_server("qr", 8795, update=True) as origin:
                 await run_update_scene(browser, origin)
+            async with demo_server("qr", 8794, update="ghcr") as origin:
+                await run_update_ghcr_scene(browser, origin)
         finally:
             await browser.close()
     print("界面冒烟测试全部通过，截图已保存到 测试/screenshots/")

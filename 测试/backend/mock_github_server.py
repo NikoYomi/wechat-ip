@@ -66,6 +66,7 @@ class MockGitHubServer:
                             "path": self.path,
                             "accept": self.headers.get("Accept", ""),
                             "user_agent": self.headers.get("User-Agent", ""),
+                            "authorization": self.headers.get("Authorization", ""),
                         }
                     )
                     delay = state.delay
