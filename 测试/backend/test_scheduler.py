@@ -1,0 +1,349 @@
+"""调度器核心逻辑测试（不启动浏览器，纯内存替身）。"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from fakes import FakeAutomation, FakeDetector, failed_detection, ok_detection
+from wechatip.config import Settings
+from wechatip.db import Database
+from wechatip.scheduler import BusyError, Scheduler
+from wechatip.session import SessionStore
+from wechatip.wecom import UpdateResult
+
+pytestmark = pytest.mark.asyncio
+
+
+def make_scheduler(
+    tmp_path,
+    *,
+    detection=None,
+    auto_update: bool = True,
+    session_exists: bool = True,
+    apps=("1000002",),
+    disabled=(),
+    **overrides,
+):
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        scheduler_enabled=False,
+        auto_update=auto_update,
+        **overrides,
+    )
+    db = Database(settings.db_path)
+    session = SessionStore(settings.session_path)
+    if session_exists:
+        session.save({"cookies": [{"name": "sid", "value": "fake"}], "origins": []})
+    for app_id in apps:
+        if db.get_app(app_id) is None:
+            db.add_app(app_id)
+    for app_id in disabled:
+        db.set_app_enabled(app_id, False)
+    detector = FakeDetector(detection)
+    automation = FakeAutomation(session, db)
+    scheduler = Scheduler(db, detector, automation, settings)
+    return SimpleNamespace(
+        db=db,
+        session=session,
+        detector=detector,
+        automation=automation,
+        scheduler=scheduler,
+        settings=settings,
+    )
+
+
+class TestIpCheck:
+    async def test_first_check_updates_apps_and_records_sync(self, tmp_path):
+        env = make_scheduler(tmp_path)
+        result = await env.scheduler.run_ip_check()
+        assert result["ok"] is True
+        assert result["changed"] is True
+        assert result["ip_text"] == "203.0.113.5"
+        assert [r["app_id"] for r in result["results"]] == ["1000002"]
+        assert env.automation.update_calls == [("1000002", ["203.0.113.5"])]
+        assert env.db.get_kv("last_ip") == "203.0.113.5"
+        assert env.db.get_kv("last_check_ok") is True
+        assert env.db.get_kv("last_synced_ip") == "203.0.113.5"
+        assert env.db.get_kv("last_update_ok") is True
+        app = env.db.get_app("1000002")
+        assert app.last_status == "success"
+        assert "203.0.113.5" in app.last_message
+
+    async def test_same_ip_does_not_trigger_update_again(self, tmp_path):
+        env = make_scheduler(tmp_path)
+        await env.scheduler.run_ip_check()
+        second = await env.scheduler.run_ip_check()
+        assert second["ok"] is True
+        assert second["changed"] is False
+        assert second["results"] == []
+        assert len(env.automation.update_calls) == 1
+
+    async def test_ip_change_triggers_update_with_new_ip(self, tmp_path):
+        env = make_scheduler(tmp_path)
+        await env.scheduler.run_ip_check()
+        env.detector.result = ok_detection("203.0.113.6")
+        result = await env.scheduler.run_ip_check()
+        assert result["changed"] is True
+        assert result["ip_text"] == "203.0.113.6"
+        assert env.automation.update_calls[-1] == ("1000002", ["203.0.113.6"])
+        assert env.db.get_kv("last_synced_ip") == "203.0.113.6"
+        change_events = [
+            e for e in env.db.list_events(limit=50) if "检测到公网 IP" in e["message"]
+        ]
+        assert len(change_events) == 2
+
+    async def test_auto_update_disabled_skips_update_then_enables(self, tmp_path):
+        env = make_scheduler(tmp_path, auto_update=False)
+        result = await env.scheduler.run_ip_check()
+        assert result["ok"] is True
+        assert result["results"] == []
+        assert env.automation.update_calls == []
+        assert env.db.get_kv("last_synced_ip") is None
+        assert env.db.get_kv("last_ip") == "203.0.113.5"
+
+        updated = env.scheduler.apply_settings({"auto_update": True})
+        assert updated["auto_update"] is True
+        result = await env.scheduler.run_ip_check()
+        assert result["results"] and result["ok"] is True
+        assert env.automation.update_calls == [("1000002", ["203.0.113.5"])]
+
+    async def test_failed_update_is_retried_on_next_check(self, tmp_path):
+        env = make_scheduler(tmp_path)
+        env.automation.results["1000002"] = UpdateResult(False, "保存失败：弹窗未关闭")
+        first = await env.scheduler.run_ip_check()
+        assert first["ok"] is False
+        assert env.db.get_kv("last_update_ok") is False
+        assert env.db.get_kv("last_synced_ip") is None
+        assert env.db.get_app("1000002").last_status == "failed"
+
+        env.automation.results.pop("1000002")
+        second = await env.scheduler.run_ip_check()  # IP 未变，但上次失败 → 重试
+        assert second["ok"] is True
+        assert len(env.automation.update_calls) == 2
+        assert env.db.get_kv("last_update_ok") is True
+        assert env.db.get_kv("last_synced_ip") == "203.0.113.5"
+
+    async def test_disabled_apps_are_skipped(self, tmp_path):
+        env = make_scheduler(tmp_path, apps=("1000002", "2000003"), disabled=("2000003",))
+        result = await env.scheduler.run_ip_check()
+        assert [r["app_id"] for r in result["results"]] == ["1000002"]
+        assert env.automation.update_calls == [("1000002", ["203.0.113.5"])]
+        assert env.db.get_app("2000003").last_status == "never"
+
+    async def test_multiple_ips_joined_with_semicolon(self, tmp_path):
+        env = make_scheduler(tmp_path, detection=ok_detection("192.0.2.1", "192.0.2.2"))
+        result = await env.scheduler.run_ip_check()
+        assert result["ip_text"] == "192.0.2.1;192.0.2.2"
+        assert env.automation.update_calls == [("1000002", ["192.0.2.1", "192.0.2.2"])]
+        assert env.db.get_kv("last_synced_ip") == "192.0.2.1;192.0.2.2"
+
+    async def test_no_enabled_apps_still_detects(self, tmp_path):
+        env = make_scheduler(tmp_path, apps=())
+        result = await env.scheduler.run_ip_check()
+        assert result["ok"] is True
+        assert result["results"] == []
+        assert env.automation.update_calls == []
+        assert env.db.get_kv("last_ip") == "203.0.113.5"
+        assert env.db.get_kv("last_synced_ip") is None
+
+    async def test_detection_failure_keeps_previous_state(self, tmp_path):
+        env = make_scheduler(tmp_path)
+        await env.scheduler.run_ip_check()
+        env.detector.result = failed_detection()
+        result = await env.scheduler.run_ip_check()
+        assert result["ok"] is False
+        assert "检测失败" in result["message"]
+        assert env.db.get_kv("last_ip") == "203.0.113.5"
+        assert env.db.get_kv("last_check_ok") is False
+        assert env.db.get_kv("last_check_error")
+        assert env.db.get_kv("last_synced_ip") == "203.0.113.5"  # 保持不变
+        assert len(env.automation.update_calls) == 1
+
+    async def test_detector_exception_is_handled(self, tmp_path):
+        env = make_scheduler(tmp_path)
+        env.detector.result = RuntimeError("全部查询源超时")
+        result = await env.scheduler.run_ip_check()
+        assert result["ok"] is False
+        assert env.db.get_kv("last_check_ok") is False
+        assert "全部查询源超时" in env.db.get_kv("last_check_error")
+
+
+class TestUpdateAll:
+    async def test_manual_update_detects_then_updates_all(self, tmp_path):
+        env = make_scheduler(tmp_path, apps=("1000002", "2000003"))
+        result = await env.scheduler.run_update_all()
+        assert result["ok"] is True
+        assert [r["app_id"] for r in result["results"]] == ["1000002", "2000003"]
+        assert env.detector.calls == 1
+        assert env.db.get_kv("last_ip") == "203.0.113.5"
+        assert env.db.get_kv("last_synced_ip") == "203.0.113.5"
+
+    async def test_manual_update_without_apps(self, tmp_path):
+        env = make_scheduler(tmp_path, apps=())
+        result = await env.scheduler.run_update_all()
+        assert result["ok"] is False
+        assert "没有已启用的应用" in result["message"]
+
+    async def test_manual_update_without_session(self, tmp_path):
+        env = make_scheduler(tmp_path, session_exists=False)
+        result = await env.scheduler.run_update_all()
+        assert result["ok"] is False
+        assert "登录" in result["message"]
+        assert env.automation.update_calls == []
+        assert env.db.get_kv("last_update_ok") is False
+
+    async def test_manual_update_detection_failure(self, tmp_path):
+        env = make_scheduler(tmp_path, detection=failed_detection())
+        result = await env.scheduler.run_update_all()
+        assert result["ok"] is False
+        assert "检测失败" in result["message"]
+        assert env.automation.update_calls == []
+
+    async def test_session_expired_during_update_marks_state(self, tmp_path):
+        from wechatip.wecom import SessionExpiredError
+
+        env = make_scheduler(tmp_path, apps=("1000002", "2000003"))
+        env.automation.results["1000002"] = SessionExpiredError("登录已失效，请重新扫码登录")
+        result = await env.scheduler.run_update_all()
+        assert result["ok"] is False
+        assert result["session_expired"] is True
+        assert "登录已失效" in result["message"]
+        assert len(result["results"]) == 1
+        assert env.automation.update_calls == [("1000002", ["203.0.113.5"])]
+        assert env.db.get_kv("last_update_ok") is False
+        assert env.db.get_kv("last_synced_ip") is None
+        assert env.db.get_app("1000002").last_status == "failed"
+        assert env.db.get_app("2000003").last_status == "never"
+
+
+class TestKeepaliveAndBusy:
+    async def test_run_keepalive_delegates(self, tmp_path):
+        env = make_scheduler(tmp_path)
+        assert await env.scheduler.run_keepalive() is True
+        assert env.automation.keepalive_calls == 1
+        env.automation.keepalive_ok = False
+        assert await env.scheduler.run_keepalive() is False
+
+    async def test_busy_guard(self, tmp_path):
+        env = make_scheduler(tmp_path)
+
+        class SlowDetector(FakeDetector):
+            def __init__(self):
+                super().__init__()
+                self.gate = asyncio.Event()
+                self.started = asyncio.Event()
+
+            async def detect(self):
+                self.started.set()
+                await self.gate.wait()
+                return ok_detection("203.0.113.5")
+
+        slow = SlowDetector()
+        env.scheduler.detector = slow
+        task = asyncio.create_task(env.scheduler.run_ip_check())
+        await slow.started.wait()
+        with pytest.raises(BusyError):
+            await env.scheduler.run_update_all()
+        with pytest.raises(BusyError):
+            await env.scheduler.run_ip_check()
+        assert await env.scheduler.run_keepalive() is False
+        slow.gate.set()
+        await task
+
+    async def test_detection_result_recorded_under_double_check(self, tmp_path):
+        env = make_scheduler(tmp_path)
+        await env.scheduler.run_ip_check()
+        await env.scheduler.run_ip_check()
+        assert env.detector.calls == 2
+
+
+class TestSettings:
+    async def test_apply_settings_validates_and_persists(self, tmp_path):
+        env = make_scheduler(tmp_path)
+        updated = env.scheduler.apply_settings(
+            {"ip_check_interval": 300, "keepalive_interval": 120, "auto_update": False}
+        )
+        assert updated == {
+            "ip_check_interval": 300,
+            "keepalive_interval": 120,
+            "auto_update": False,
+            "trusted_ip_limit": 3,
+        }
+        assert env.db.get_kv("settings")["ip_check_interval"] == 300
+        event = env.db.list_events(limit=5)[0]
+        assert "设置" in event["message"]
+
+    @pytest.mark.parametrize(
+        "patch",
+        [
+            {"ip_check_interval": 10},
+            {"ip_check_interval": 3601},
+            {"keepalive_interval": 10},
+            {"keepalive_interval": 99999},
+            {"ip_check_interval": "abc"},
+            {"auto_update": "yes"},
+        ],
+    )
+    async def test_apply_settings_rejects_invalid(self, tmp_path, patch):
+        env = make_scheduler(tmp_path)
+        with pytest.raises(ValueError):
+            env.scheduler.apply_settings(patch)
+        assert env.db.get_kv("settings") is None
+
+    async def test_settings_survive_restart(self, tmp_path):
+        env = make_scheduler(tmp_path)
+        env.scheduler.apply_settings({"ip_check_interval": 600})
+        env.db.close()
+        env2 = make_scheduler(tmp_path)
+        assert env2.scheduler.effective_settings()["ip_check_interval"] == 600
+
+
+class TestLoops:
+    async def test_loops_run_and_stop(self, tmp_path):
+        env = make_scheduler(tmp_path, ip_check_interval=1, keepalive_interval=1)
+        env.scheduler.start()
+        try:
+            assert env.scheduler.is_running is True
+            deadline = time.monotonic() + 5
+            while env.detector.calls < 1 and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            assert env.detector.calls >= 1
+            assert env.scheduler.next_ip_check_at is not None
+            assert env.scheduler.next_keepalive_at is not None
+
+            deadline = time.monotonic() + 5
+            while env.automation.keepalive_calls < 1 and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            assert env.automation.keepalive_calls >= 1
+        finally:
+            await env.scheduler.stop()
+        assert env.scheduler.is_running is False
+        calls_at_stop = env.detector.calls
+        await asyncio.sleep(1.3)
+        assert env.detector.calls == calls_at_stop
+
+    async def test_start_twice_is_safe(self, tmp_path):
+        env = make_scheduler(tmp_path, ip_check_interval=1, keepalive_interval=1)
+        env.scheduler.start()
+        env.scheduler.start()
+        try:
+            await asyncio.sleep(0.3)
+            assert env.scheduler.is_running is True
+        finally:
+            await env.scheduler.stop()
+
+    async def test_loop_survives_failing_detection(self, tmp_path):
+        env = make_scheduler(
+            tmp_path, detection=failed_detection(), ip_check_interval=1, keepalive_interval=10
+        )
+        env.scheduler.start()
+        try:
+            await asyncio.sleep(0.5)
+            assert env.detector.calls >= 1
+            assert env.scheduler.is_running is True
+        finally:
+            await env.scheduler.stop()

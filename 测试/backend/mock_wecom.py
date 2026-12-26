@@ -1,0 +1,503 @@
+"""本地假企业微信管理后台（仅用于测试/本地演示，不连接真实企业微信）。
+
+模拟真实页面中最关键的部分：
+- 登录页 `/wework_admin/loginpage_wx?from=myhome`：含一个无用的 about:blank iframe 和一个二维码 iframe；
+- 二维码 iframe：`img.qrcode_login_img`；轮询扫码状态；需要时显示短信验证码面板
+  （`.receive_captcha_panel` + input + `.confirm_btn`）；
+- 管理后台 `/wework_admin/frame`：校验 `sid` cookie，未登录 302 回登录页；登录后渲染
+  `.frame_nav` 等成功特征；hash 为 `#apps/modApiApp/<id>` 时渲染应用页：
+  `.js_show_ipConfig_dialog` 内的「配置」链接、`textarea.js_ipConfig_textarea`、
+  `.js_ipConfig_confirmBtn`；
+- 保存接口可切换行为（ok / fail / stuck / silent_drop），用于验证"确认保存"逻辑。
+
+单独运行：`python3 测试/backend/mock_wecom.py`（默认 127.0.0.1:8899）。
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import secrets
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+# 1x1 透明 PNG
+PNG_BYTES = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+)
+
+_IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+
+def parse_saved_ips(text: str) -> list[str]:
+    """按页面真实行为解析文本框内容：换行/分号/逗号/空白分隔，去重保序。"""
+    result: list[str] = []
+    for raw in _IP_RE.findall(text or ""):
+        octets = raw.split(".")
+        if any(not o.isdigit() or int(o) > 255 or (len(o) > 1 and o.startswith("0")) for o in octets):
+            raise ValueError(f"非法的 IP 地址：{raw}")
+        if raw not in result:
+            result.append(raw)
+    return result
+
+
+class MockWecomState:
+    def __init__(
+        self,
+        *,
+        login_mode: str = "success",  # 扫码后直接成功(success) 或需要短信验证码(captcha)
+        captcha_code: str = "123456",
+        app_ips: dict[str, list[str]] | None = None,
+        save_behavior: str = "ok",  # ok | fail | stuck | silent_drop
+        save_error: str = "保存失败：企业可信IP数量超出上限",
+        max_ips: int = 3,
+        rotate_cookie_on_frame: bool = False,
+    ) -> None:
+        self.lock = threading.RLock()
+        self.login_mode = login_mode
+        self.captcha_code = captcha_code
+        self.scan_mode: str | None = None  # None | "success" | "captcha"
+        self.sessions: dict[str, dict] = {}
+        self.issued_sids: list[str] = []
+        self.app_ips: dict[str, list[str]] = (
+            dict(app_ips)
+            if app_ips is not None
+            else {"1000002": ["198.51.100.1", "203.0.113.2"]}
+        )
+        self.save_behavior = save_behavior
+        self.save_error = save_error
+        self.max_ips = max_ips
+        self.rotate_cookie_on_frame = rotate_cookie_on_frame
+        self.requests: list[tuple[str, str]] = []
+        self.login_page_views = 0
+        self.qr_poll_count = 0
+        self.frame_views = 0
+        self.save_attempts: list[dict] = []
+
+    def mark_scanned(self) -> None:
+        """模拟用户用手机扫码。"""
+        with self.lock:
+            self.scan_mode = "captcha" if self.login_mode == "captcha" else "success"
+
+    def expire_all_sessions(self) -> None:
+        """模拟服务端让所有会话失效（cookie 过期/被踢）。"""
+        with self.lock:
+            self.sessions.clear()
+
+    def _new_session(self) -> str:
+        sid = secrets.token_hex(8)
+        self.sessions[sid] = {"created": True}
+        self.issued_sids.append(sid)
+        return sid
+
+
+def _sid_from_cookie(header: str | None) -> str | None:
+    for part in (header or "").split(";"):
+        name, _, value = part.strip().partition("=")
+        if name == "sid" and value:
+            return value
+    return None
+
+
+class MockWecomServer:
+    def __init__(self, state: MockWecomState | None = None, host: str = "127.0.0.1", port: int = 0) -> None:
+        self.state = state or MockWecomState()
+        self.host = host
+        self._requested_port = port
+        self._httpd: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.port = 0
+
+    @property
+    def origin(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    def start(self) -> MockWecomServer:
+        server_ref = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            # ---------- 响应辅助 ----------
+            def _send(self, status: int, body: bytes, content_type: str, headers: dict[str, str] | None = None) -> None:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                for key, value in (headers or {}).items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _html(self, status: int, html: str, headers: dict[str, str] | None = None) -> None:
+                self._send(status, html.encode("utf-8"), "text/html; charset=utf-8", headers)
+
+            def _json(self, status: int, payload: dict, headers: dict[str, str] | None = None) -> None:
+                self._send(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8", headers)
+
+            def _redirect(self, location: str, headers: dict[str, str] | None = None) -> None:
+                extra = {"Location": location}
+                extra.update(headers or {})
+                self._send(302, b"", "text/plain; charset=utf-8", extra)
+
+            def _cookie_sid(self) -> str | None:
+                return _sid_from_cookie(self.headers.get("Cookie"))
+
+            def _valid_sid(self) -> str | None:
+                sid = self._cookie_sid()
+                with server_ref.state.lock:
+                    if sid and sid in server_ref.state.sessions:
+                        return sid
+                return None
+
+            def _read_json(self) -> dict:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b"{}"
+                try:
+                    return json.loads(raw.decode("utf-8"))
+                except json.JSONDecodeError:
+                    return {}
+
+            # ---------- 路由 ----------
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urlparse(self.path)
+                path = parsed.path
+                state = server_ref.state
+                with state.lock:
+                    state.requests.append(("GET", self.path))
+
+                if path == "/wework_admin/loginpage_wx":
+                    with state.lock:
+                        state.login_page_views += 1
+                    if self._valid_sid():
+                        return self._redirect("/wework_admin/frame#index")
+                    return self._html(200, LOGIN_PAGE_HTML)
+
+                if path == "/qr_frame":
+                    return self._html(200, QR_FRAME_HTML)
+
+                if path == "/empty_frame":
+                    return self._html(200, "<html><body></body></html>")
+
+                if path == "/qr_png":
+                    return self._send(200, PNG_BYTES, "image/png")
+
+                if path == "/qr_frame/poll":
+                    with state.lock:
+                        state.qr_poll_count += 1
+                        mode = state.scan_mode
+                        if mode == "success":
+                            sid = state._new_session()
+                            state.scan_mode = None
+                            return self._json(
+                                200,
+                                {"status": "success"},
+                                {"Set-Cookie": f"sid={sid}; Path=/; Max-Age=3600"},
+                            )
+                        if mode == "captcha":
+                            return self._json(200, {"status": "captcha"})
+                    return self._json(200, {"status": "idle"})
+
+                if path == "/wework_admin/frame":
+                    with state.lock:
+                        state.frame_views += 1
+                    sid = self._valid_sid()
+                    if not sid:
+                        return self._redirect("/wework_admin/loginpage_wx?from=myhome")
+                    headers: dict[str, str] = {}
+                    with state.lock:
+                        if state.rotate_cookie_on_frame:
+                            state.sessions.pop(sid, None)
+                            new_sid = state._new_session()
+                            headers["Set-Cookie"] = f"sid={new_sid}; Path=/; Max-Age=3600"
+                    return self._html(200, FRAME_PAGE_HTML, headers)
+
+                if path == "/wework_admin/api/app":
+                    if not self._valid_sid():
+                        return self._json(401, {"ok": False, "message": "未登录"})
+                    app_id = (parse_qs(parsed.query).get("id") or [""])[0]
+                    with state.lock:
+                        exists = app_id in state.app_ips
+                    return self._json(200, {"ok": exists})
+
+                if path == "/wework_admin/api/app/trusted_ips":
+                    if not self._valid_sid():
+                        return self._json(401, {"ok": False, "message": "未登录"})
+                    app_id = (parse_qs(parsed.query).get("id") or [""])[0]
+                    with state.lock:
+                        ips = list(state.app_ips.get(app_id, []))
+                    return self._json(200, {"ok": True, "ips": ips})
+
+                return self._json(404, {"ok": False, "message": "not found"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                parsed = urlparse(self.path)
+                path = parsed.path
+                state = server_ref.state
+                with state.lock:
+                    state.requests.append(("POST", self.path))
+                body = self._read_json()
+
+                if path == "/qr_frame/captcha":
+                    with state.lock:
+                        mode = state.scan_mode
+                        code = str(body.get("code") or "")
+                        if mode != "captcha":
+                            return self._json(400, {"ok": False, "message": "当前无需验证码"})
+                        if code != state.captcha_code:
+                            return self._json(200, {"ok": False, "message": "验证码错误，请重新输入"})
+                        sid = state._new_session()
+                        state.scan_mode = None
+                        return self._json(
+                            200,
+                            {"ok": True, "redirect": "/wework_admin/frame#index"},
+                            {"Set-Cookie": f"sid={sid}; Path=/; Max-Age=3600"},
+                        )
+
+                if path == "/wework_admin/api/app/trusted_ips":
+                    if not self._valid_sid():
+                        return self._json(401, {"ok": False, "message": "未登录"})
+                    app_id = str(body.get("id") or "")
+                    text = str(body.get("text") or "")
+                    with state.lock:
+                        state.save_attempts.append({"id": app_id, "text": text})
+                        behavior = state.save_behavior
+                        if behavior == "fail":
+                            return self._json(200, {"ok": False, "message": state.save_error})
+                        if behavior == "stuck":
+                            return self._json(200, {"ok": True, "close": False})
+                        if behavior == "silent_drop":
+                            return self._json(200, {"ok": True, "close": True})
+                        try:
+                            ips = parse_saved_ips(text)
+                        except ValueError as exc:
+                            return self._json(200, {"ok": False, "message": str(exc)})
+                        if len(ips) > state.max_ips:
+                            return self._json(
+                                200,
+                                {"ok": False, "message": f"可信IP最多配置 {state.max_ips} 个，当前 {len(ips)} 个"},
+                            )
+                        if app_id not in state.app_ips:
+                            return self._json(200, {"ok": False, "message": "应用不存在"})
+                        state.app_ips[app_id] = ips
+                    return self._json(200, {"ok": True, "close": True})
+
+                return self._json(404, {"ok": False, "message": "not found"})
+
+        self._httpd = ThreadingHTTPServer((self.host, self._requested_port), Handler)
+        self._httpd.daemon_threads = True
+        self.port = self._httpd.server_address[1]
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def close(self) -> None:
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
+        if self._thread is not None:
+            self._thread.join(timeout=3)
+            self._thread = None
+
+    def __enter__(self) -> MockWecomServer:
+        return self.start()
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
+
+LOGIN_PAGE_HTML = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>企业微信登录</title></head>
+<body>
+  <div class="login_frame">
+    <iframe src="about:blank" width="0" height="0" style="display:none"></iframe>
+    <iframe src="/qr_frame" width="320" height="360" frameborder="0"></iframe>
+  </div>
+</body></html>
+"""
+
+QR_FRAME_HTML = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>扫码登录</title>
+<style>
+  body { font-family: sans-serif; margin: 0; padding: 16px; text-align: center; }
+  .receive_captcha_panel { margin-top: 12px; }
+  .receive_captcha_panel input { font-size: 18px; padding: 6px 8px; width: 150px; }
+  .confirm_btn { display: inline-block; margin-left: 8px; padding: 8px 14px; cursor: pointer;
+    background: #1e3a5f; color: #fff; border-radius: 4px; }
+  .captcha_error { color: #c00; margin-top: 8px; }
+</style></head>
+<body>
+  <div class="qr_wrap"><img class="qrcode_login_img" src="/qr_png" alt="登录二维码" width="200" height="200"></div>
+  <div class="receive_captcha_panel" style="display:none">
+    <div class="panel_title">安全验证：请输入短信验证码</div>
+    <input id="captcha_input" class="js_captcha_input" autocomplete="off" inputmode="numeric" />
+    <button class="confirm_btn" type="button">确定</button>
+    <div class="captcha_error" style="display:none"></div>
+  </div>
+  <script>
+  (function () {
+    var captchaShown = false;
+    var submitting = false;
+    function showCaptcha() {
+      if (!captchaShown) {
+        captchaShown = true;
+        document.querySelector('.receive_captcha_panel').style.display = 'block';
+      }
+    }
+    async function poll() {
+      try {
+        var res = await fetch('/qr_frame/poll', { credentials: 'include' });
+        var data = await res.json();
+        if (data.status === 'success') {
+          window.top.location.href = '/wework_admin/frame#index';
+          return;
+        }
+        if (data.status === 'captcha') {
+          showCaptcha();
+        }
+      } catch (e) {}
+      setTimeout(poll, 350);
+    }
+    document.querySelector('.confirm_btn').addEventListener('click', async function () {
+      if (submitting) return;
+      submitting = true;
+      var input = document.getElementById('captcha_input');
+      var errEl = document.querySelector('.captcha_error');
+      errEl.style.display = 'none';
+      try {
+        var res = await fetch('/qr_frame/captcha', {
+          method: 'POST', credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: input.value || '' })
+        });
+        var data = await res.json();
+        if (data.ok) {
+          window.top.location.href = data.redirect || '/wework_admin/frame#index';
+          return;
+        }
+        submitting = false;
+        errEl.textContent = data.message || '验证码错误';
+        errEl.style.display = 'block';
+        input.value = '';
+      } catch (e) {
+        submitting = false;
+        errEl.textContent = '网络错误';
+        errEl.style.display = 'block';
+      }
+    });
+    poll();
+  })();
+  </script>
+</body></html>
+"""
+
+FRAME_PAGE_HTML = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>企业微信管理后台</title>
+<style>
+  body { font-family: sans-serif; margin: 0; padding: 24px; }
+  .frame_nav { display: flex; gap: 16px; border-bottom: 1px solid #ddd; padding-bottom: 12px; }
+  .frame_nav_item_title { font-weight: 600; }
+  ._mod_card { border: 1px solid #ddd; border-radius: 6px; padding: 16px; margin-top: 16px; max-width: 560px; }
+  ._mod_card_operationLink { margin-left: 12px; color: #1e3a5f; cursor: pointer; }
+  .ip_config_dialog { margin-top: 16px; }
+  .js_ipConfig_textarea { width: 100%; height: 120px; font-size: 14px; padding: 8px; box-sizing: border-box; }
+  .error_tip { color: #c00; margin-top: 8px; }
+  .js_ipConfig_confirmBtn, .js_ipConfig_cancelBtn { display: inline-block; margin-top: 10px; margin-right: 10px;
+    padding: 8px 16px; cursor: pointer; border-radius: 4px; }
+  .js_ipConfig_confirmBtn { background: #1e3a5f; color: #fff; }
+</style></head>
+<body>
+  <div id="_hmt_click">
+    <div class="frame_nav">
+      <span class="frame_nav_item_title">应用管理</span>
+      <span class="frame_nav_item_title">通讯录</span>
+      <span class="frame_nav_item_title">我的企业</span>
+    </div>
+    <div class="index_colLeft"><div class="index_greeting">欢迎回来</div></div>
+    <div id="app_root"></div>
+  </div>
+  <script>
+  (function () {
+    var root = document.getElementById('app_root');
+    var m = (location.hash || '').match(/modApiApp\\/(\\d+)/);
+    if (!m) return;
+    var appId = m[1];
+    fetch('/wework_admin/api/app?id=' + encodeURIComponent(appId), { credentials: 'include' })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (!d.ok) {
+          root.innerHTML = '<div class="empty_tip">应用不存在</div>';
+          return;
+        }
+        root.innerHTML =
+          '<div class="js_show_ipConfig_dialog">' +
+            '<div class="_mod_card">' +
+              '<span class="mod_card_title">企业可信IP</span>' +
+              '<a href="javascript:;" class="_mod_card_operationLink">配置</a>' +
+            '</div>' +
+            '<div class="ip_config_dialog" style="display:none">' +
+              '<div class="dialog_title">配置企业可信IP</div>' +
+              '<textarea class="js_ipConfig_textarea"></textarea>' +
+              '<div class="error_tip" style="display:none"></div>' +
+              '<div>' +
+                '<a href="javascript:;" class="js_ipConfig_cancelBtn">取消</a>' +
+                '<a href="javascript:;" class="js_ipConfig_confirmBtn">确定</a>' +
+              '</div>' +
+            '</div>' +
+          '</div>';
+        var link = root.querySelector('._mod_card_operationLink');
+        var dialog = root.querySelector('.ip_config_dialog');
+        var ta = root.querySelector('.js_ipConfig_textarea');
+        var err = root.querySelector('.error_tip');
+        link.addEventListener('click', function () {
+          fetch('/wework_admin/api/app/trusted_ips?id=' + encodeURIComponent(appId), { credentials: 'include' })
+            .then(function (r) { return r.json(); })
+            .then(function (d) {
+              ta.value = (d.ips || []).join('\\n');
+              err.style.display = 'none';
+              dialog.style.display = 'block';
+            });
+        });
+        root.querySelector('.js_ipConfig_cancelBtn').addEventListener('click', function () {
+          dialog.style.display = 'none';
+        });
+        root.querySelector('.js_ipConfig_confirmBtn').addEventListener('click', function () {
+          fetch('/wework_admin/api/app/trusted_ips', {
+            method: 'POST', credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: appId, text: ta.value })
+          }).then(function (r) { return r.json(); }).then(function (d) {
+            if (d.ok && d.close !== false) {
+              dialog.style.display = 'none';
+            } else if (!d.ok) {
+              err.textContent = d.message || '保存失败';
+              err.style.display = 'block';
+            }
+          }).catch(function () {
+            err.textContent = '网络错误';
+            err.style.display = 'block';
+          });
+        });
+      });
+  })();
+  </script>
+</body></html>
+"""
+
+
+if __name__ == "__main__":
+    import sys
+
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8899
+    srv = MockWecomServer(port=port).start()
+    print(f"mock wecom admin: {srv.origin}")
+    try:
+        threading.Event().wait()
+    except KeyboardInterrupt:
+        srv.close()

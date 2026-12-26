@@ -1,0 +1,392 @@
+"""后台调度：定时检测公网 IP / 自动更新可信 IP / 定时保活会话。"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+from collections.abc import Callable
+from urllib.parse import urlparse
+
+from .config import Settings
+from .db import Database
+from .ip_service import IpDetection, IpDetector, ips_changed
+from .wecom import SessionExpiredError, UpdateResult, scrub_message
+
+logger = logging.getLogger(__name__)
+
+MIN_INTERVAL = 30
+MAX_INTERVAL = 3600
+
+
+class BusyError(Exception):
+    """已有检测/更新任务在执行。"""
+
+
+def short_source(url: str | None) -> str:
+    if not url:
+        return "未知来源"
+    try:
+        host = urlparse(url).hostname
+    except ValueError:
+        host = None
+    return host or url
+
+
+class Scheduler:
+    def __init__(
+        self,
+        db: Database,
+        detector: IpDetector,
+        automation,
+        settings: Settings,
+        now: Callable[[], float] = time.time,
+    ) -> None:
+        self.db = db
+        self.detector = detector
+        self.automation = automation
+        self.settings = settings
+        self.now = now
+
+        self._run_lock = asyncio.Lock()
+        self._running = False
+        self._ip_task: asyncio.Task | None = None
+        self._keepalive_task: asyncio.Task | None = None
+        self._wake_ip = asyncio.Event()
+        self._wake_keepalive = asyncio.Event()
+        self.next_ip_check_at: float | None = None
+        self.next_keepalive_at: float | None = None
+
+        self.ip_check_interval = settings.ip_check_interval
+        self.keepalive_interval = settings.keepalive_interval
+        self.auto_update = settings.auto_update
+        overrides = db.get_kv("settings") or {}
+        if isinstance(overrides, dict):
+            self._apply_overrides(overrides)
+
+    # ---------- 设置 ----------
+    def _apply_overrides(self, overrides: dict) -> None:
+        value = overrides.get("ip_check_interval")
+        if isinstance(value, int) and not isinstance(value, bool) and MIN_INTERVAL <= value <= MAX_INTERVAL:
+            self.ip_check_interval = value
+        value = overrides.get("keepalive_interval")
+        if isinstance(value, int) and not isinstance(value, bool) and MIN_INTERVAL <= value <= MAX_INTERVAL:
+            self.keepalive_interval = value
+        value = overrides.get("auto_update")
+        if isinstance(value, bool):
+            self.auto_update = value
+
+    def effective_settings(self) -> dict:
+        return {
+            "ip_check_interval": self.ip_check_interval,
+            "keepalive_interval": self.keepalive_interval,
+            "auto_update": self.auto_update,
+            "trusted_ip_limit": self.settings.trusted_ip_limit,
+        }
+
+    def apply_settings(self, patch: dict) -> dict:
+        overrides = self.db.get_kv("settings")
+        if not isinstance(overrides, dict):
+            overrides = {}
+        new_overrides = dict(overrides)
+        for key, value in patch.items():
+            if key == "auto_update":
+                if not isinstance(value, bool):
+                    raise ValueError("自动更新开关必须是布尔值")
+                new_overrides[key] = value
+            elif key in ("ip_check_interval", "keepalive_interval"):
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ValueError("间隔必须为整数秒")
+                if not MIN_INTERVAL <= value <= MAX_INTERVAL:
+                    raise ValueError(
+                        f"间隔需在 {MIN_INTERVAL}–{MAX_INTERVAL} 秒之间（当前填写 {value} 秒）"
+                    )
+                new_overrides[key] = value
+            else:
+                raise ValueError(f"未知的设置项：{key}")
+        self.db.set_kv("settings", new_overrides)
+        self._apply_overrides(new_overrides)
+        self._wake_ip.set()
+        self._wake_keepalive.set()
+        self.db.add_event("info", "system", "设置已更新，新的定时间隔已生效", ts=self.now())
+        return self.effective_settings()
+
+    # ---------- 生命周期 ----------
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    @property
+    def busy(self) -> bool:
+        return self._run_lock.locked()
+
+    def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._wake_ip.clear()
+        self._wake_keepalive.clear()
+        self._ip_task = asyncio.create_task(self._ip_loop())
+        self._keepalive_task = asyncio.create_task(self._keepalive_loop())
+
+    async def stop(self) -> None:
+        self._running = False
+        tasks = [t for t in (self._ip_task, self._keepalive_task) if t is not None]
+        self._ip_task = None
+        self._keepalive_task = None
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self.next_ip_check_at = None
+        self.next_keepalive_at = None
+
+    async def _ip_loop(self) -> None:
+        next_run = self.now()
+        while self._running:
+            self.next_ip_check_at = next_run
+            delay = max(0.0, next_run - self.now())
+            try:
+                if delay > 0:
+                    await asyncio.wait_for(self._wake_ip.wait(), timeout=delay)
+                else:
+                    await asyncio.sleep(0)
+            except asyncio.TimeoutError:
+                pass
+            if not self._running:
+                break
+            woken = self._wake_ip.is_set()
+            self._wake_ip.clear()
+            if woken and self.now() < next_run - 0.05:
+                # 设置变更/手动唤醒：按新间隔重新计时
+                next_run = self.now() + self.ip_check_interval
+                continue
+            if self.now() < next_run - 0.05:
+                continue
+            try:
+                await self.run_ip_check()
+            except BusyError:
+                pass
+            except Exception as exc:  # noqa: BLE001 - 循环不能因单次异常退出
+                logger.warning("定时 IP 检测异常: %s", scrub_message(str(exc), 150))
+            next_run = self.now() + self.ip_check_interval
+
+    async def _keepalive_loop(self) -> None:
+        next_run = self.now() + self.keepalive_interval
+        while self._running:
+            self.next_keepalive_at = next_run
+            delay = max(0.0, next_run - self.now())
+            try:
+                if delay > 0:
+                    await asyncio.wait_for(self._wake_keepalive.wait(), timeout=delay)
+                else:
+                    await asyncio.sleep(0)
+            except asyncio.TimeoutError:
+                pass
+            if not self._running:
+                break
+            woken = self._wake_keepalive.is_set()
+            self._wake_keepalive.clear()
+            if woken and self.now() < next_run - 0.05:
+                next_run = self.now() + self.keepalive_interval
+                continue
+            if self.now() < next_run - 0.05:
+                continue
+            try:
+                await self.run_keepalive()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("定时保活异常: %s", scrub_message(str(exc), 150))
+            next_run = self.now() + self.keepalive_interval
+
+    # ---------- 任务 ----------
+    async def _acquire(self) -> None:
+        if self._run_lock.locked():
+            raise BusyError("已有任务正在执行，请稍后再试")
+        await self._run_lock.acquire()
+
+    async def _detect_and_store(self) -> tuple[IpDetection | None, dict]:
+        ts = self.now()
+        failure_reason = ""
+        try:
+            detection = await self.detector.detect()
+        except Exception as exc:  # noqa: BLE001 - 检测器异常按失败处理
+            detection = IpDetection(ok=False, attempts=[])
+            failure_reason = scrub_message(str(exc), 120) or "检测器异常"
+
+        if not detection.ok or not detection.ips:
+            error_text = failure_reason or "所有查询源均不可用"
+            self.db.set_kv("last_check_at", ts)
+            self.db.set_kv("last_check_ok", False)
+            self.db.set_kv("last_check_error", error_text)
+            msg = f"公网 IP 检测失败：{error_text}（已保留上次结果）"
+            self.db.add_event("warning", "ip", msg, ts=ts)
+            return None, {
+                "ok": False,
+                "changed": False,
+                "message": msg,
+                "ip_text": None,
+                "ips": [],
+                "source": None,
+                "agreement": 0,
+                "results": [],
+            }
+
+        ip_text = detection.ips_text
+        prev_ip = self.db.get_kv("last_ip")
+        changed = ip_text != (prev_ip or "")
+        self.db.set_kv("last_ip", ip_text)
+        self.db.set_kv("last_ip_source", detection.source)
+        self.db.set_kv("last_ip_agreement", detection.agreement)
+        self.db.set_kv("last_check_at", ts)
+        self.db.set_kv("last_check_ok", True)
+        self.db.set_kv("last_check_error", None)
+        if changed:
+            host = short_source(detection.source)
+            if detection.agreement > 1:
+                agree = f"{detection.agreement} 个来源一致"
+            else:
+                agree = "仅 1 个来源，未交叉验证"
+            self.db.add_event(
+                "info", "ip", f"检测到公网 IP：{ip_text}（来源 {host}，{agree}）", ts=ts
+            )
+        return detection, {
+            "ok": True,
+            "changed": changed,
+            "message": f"检测到公网 IP：{ip_text}",
+            "ip_text": ip_text,
+            "ips": list(detection.ips),
+            "source": detection.source,
+            "agreement": detection.agreement,
+            "results": [],
+        }
+
+    def _needs_sync(self, ips: list[str]) -> bool:
+        if not ips:
+            return False
+        if ips_changed(self.db.get_kv("last_synced_ip"), ips):
+            return True
+        return self.db.get_kv("last_update_ok") is False
+
+    async def run_ip_check(self, auto_update: bool | None = None) -> dict:
+        """检测公网 IP；IP 变化（或上次同步失败）且启用自动更新时同步到所有启用应用。"""
+        await self._acquire()
+        try:
+            detection, payload = await self._detect_and_store()
+            if detection is None:
+                return payload
+            do_auto = self.auto_update if auto_update is None else auto_update
+            if do_auto and self._needs_sync(detection.ips):
+                enabled_apps = [a for a in self.db.list_apps() if a.enabled]
+                if enabled_apps:
+                    update_result = await self._run_update_locked(detection.ips, payload["ip_text"])
+                    payload["results"] = update_result["results"]
+                    payload["session_expired"] = update_result.get("session_expired", False)
+                    payload["ok"] = update_result["ok"]
+                    payload["message"] = f"{payload['message']}；{update_result['message']}"
+            return payload
+        finally:
+            self._run_lock.release()
+
+    async def run_update_all(self) -> dict:
+        """立即检测公网 IP 并更新所有已启用应用的可信 IP。"""
+        await self._acquire()
+        try:
+            detection, payload = await self._detect_and_store()
+            if detection is None:
+                return payload
+            return await self._run_update_locked(detection.ips, payload["ip_text"])
+        finally:
+            self._run_lock.release()
+
+    async def _run_update_locked(self, ips: list[str], ip_text: str) -> dict:
+        enabled_apps = [a for a in self.db.list_apps() if a.enabled]
+        if not enabled_apps:
+            ts = self.now()
+            msg = "没有已启用的应用，未执行更新"
+            self.db.set_kv("last_update_at", ts)
+            self.db.set_kv("last_update_ok", False)
+            self.db.add_event("warning", "update", msg, ts=ts)
+            return {"ok": False, "message": msg, "results": [], "session_expired": False}
+
+        if self.automation.session.load() is None:
+            ts = self.now()
+            msg = "尚未登录企业微信管理后台，请先扫码登录"
+            if self.db.get_kv("session_status") != "expired":
+                self.db.set_kv("session_status", "none")
+            self.db.set_kv("last_update_at", ts)
+            self.db.set_kv("last_update_ok", False)
+            self.db.add_event("warning", "update", msg, ts=ts)
+            return {"ok": False, "message": msg, "results": [], "session_expired": False}
+
+        results: list[dict] = []
+        session_expired = False
+        abort_message = ""
+        for app in enabled_apps:
+            try:
+                res = await self.automation.update_app(app.app_id, ips)
+            except SessionExpiredError as exc:
+                session_expired = True
+                abort_message = str(exc) or "登录已失效，请重新扫码登录"
+                ts = self.now()
+                self.db.set_kv("session_status", "expired")
+                self.db.record_app_result(app.app_id, False, abort_message, ts=ts)
+                self.db.add_event(
+                    "error", "update", f"应用 {app.app_id} 更新失败：{abort_message}", ts=ts
+                )
+                results.append({"app_id": app.app_id, "ok": False, "message": abort_message})
+                break
+            except Exception as exc:  # noqa: BLE001 - 单个应用的意外错误不拖垮整轮
+                res = UpdateResult(False, "更新异常：" + scrub_message(str(exc), 200))
+            ts = self.now()
+            self.db.record_app_result(app.app_id, res.ok, res.message, ts=ts)
+            results.append({"app_id": app.app_id, "ok": res.ok, "message": res.message})
+            if res.ok:
+                self.db.add_event(
+                    "success", "update", f"应用 {app.app_id}：{res.message}", ts=ts
+                )
+            else:
+                self.db.add_event(
+                    "error", "update", f"应用 {app.app_id} 更新失败：{res.message}", ts=ts
+                )
+
+        ts = self.now()
+        all_ok = (
+            bool(results)
+            and all(r["ok"] for r in results)
+            and len(results) == len(enabled_apps)
+        )
+        self.db.set_kv("last_update_at", ts)
+        self.db.set_kv("last_update_ok", all_ok)
+        if all_ok:
+            self.db.set_kv("last_synced_ip", ip_text)
+            if len(results) == 1:
+                msg = f"可信 IP 已同步到应用 {results[0]['app_id']}：{ip_text}"
+            else:
+                msg = f"可信 IP 已同步到 {len(results)} 个应用：{ip_text}"
+        elif session_expired:
+            remaining = len(enabled_apps) - len(results)
+            msg = abort_message + (f"（剩余 {remaining} 个应用未更新）" if remaining > 0 else "")
+        else:
+            failed = [r["app_id"] for r in results if not r["ok"]]
+            msg = f"部分应用更新失败：{'、'.join(failed)}" if failed else "未执行更新"
+        return {
+            "ok": all_ok,
+            "message": msg,
+            "results": results,
+            "session_expired": session_expired,
+        }
+
+    async def run_keepalive(self) -> bool:
+        if self._run_lock.locked():
+            return False
+        async with self._run_lock:
+            try:
+                return await self.automation.keepalive()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("会话保活异常: %s", scrub_message(str(exc), 150))
+                self.db.add_event(
+                    "warning", "login", "会话保活异常：" + scrub_message(str(exc), 150), ts=self.now()
+                )
+                return False
