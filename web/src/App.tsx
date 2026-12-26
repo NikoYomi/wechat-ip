@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { api, errorMessage } from "./api";
-import { AppShell, type TabId } from "./components/AppShell";
+import { AppShell, SessionExpiredBanner, type TabId } from "./components/AppShell";
 import { LoginModal } from "./components/LoginModal";
 import { useToast } from "./components/Toast";
 import { Button, Spinner } from "./components/ui";
@@ -198,6 +198,10 @@ export default function App() {
         >
           无法连接服务：{statusError}（当前显示的是上次获取的数据）
         </div>
+      ) : null}
+
+      {status.session.status === "expired" && tab !== "dashboard" ? (
+        <SessionExpiredBanner onLogin={handleOpenLogin} />
       ) : null}
 
       {tab === "dashboard" ? (

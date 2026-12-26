@@ -177,7 +177,7 @@ class DemoLogin:
         return None
 
 
-def seed(settings: Settings) -> None:
+def seed(settings: Settings, session_expired: bool = False) -> None:
     now = time.time()
     db = Database(settings.db_path)
     session = SessionStore(settings.session_path)
@@ -193,6 +193,7 @@ def seed(settings: Settings) -> None:
         db.add_app(app_id)
     for app_id in DEMO_APPS:
         db.record_app_result(app_id, True, f"可信 IP 已更新：{DEMO_IP}（共 1 个）", ts=now - 42)
+    session_status = "expired" if session_expired else "valid"
     for key, value in {
         "last_ip": DEMO_IP,
         "last_ip_source": "https://myip.ipip.net",
@@ -203,10 +204,10 @@ def seed(settings: Settings) -> None:
         "last_synced_ip": DEMO_IP,
         "last_update_at": now - 42,
         "last_update_ok": True,
-        "session_status": "valid",
+        "session_status": session_status,
         "session_updated_at": now - 3600,
         "session_checked_at": now - 47,
-        "session_keepalive_at": now - 47,
+        "session_keepalive_at": now - 47 if not session_expired else now - 320,
     }.items():
         db.set_kv(key, value)
 
@@ -214,6 +215,8 @@ def seed(settings: Settings) -> None:
     db.add_event("info", "system", "已添加应用 1000002", ts=now - 5400)
     db.add_event("info", "system", "已添加应用 2000003", ts=now - 5350)
     db.add_event("success", "login", "扫码登录成功，会话已保存并开始保活", ts=now - 3600)
+    if session_expired:
+        db.add_event("error", "login", "登录已失效，请重新扫码登录", ts=now - 30)
     db.add_event(
         "info",
         "ip",
@@ -229,9 +232,10 @@ def seed(settings: Settings) -> None:
 
 def main() -> None:
     scene = os.environ.get("DEMO_SCENE", "qr")
+    session_expired = os.environ.get("DEMO_SESSION", "valid") == "expired"
     port = int(os.environ.get("DEMO_PORT", "8799"))
     host = os.environ.get("DEMO_HOST", "127.0.0.1")
-    data_dir = ROOT / "测试" / "tmp" / "demo-data" / scene
+    data_dir = ROOT / "测试" / "tmp" / "demo-data" / f"{scene}-{'expired' if session_expired else 'valid'}"
     if data_dir.exists():
         shutil.rmtree(data_dir)
 
@@ -244,7 +248,7 @@ def main() -> None:
         ip_check_interval=180,
         keepalive_interval=300,
     )
-    seed(settings)
+    seed(settings, session_expired=session_expired)
 
     db = Database(settings.db_path)
     session = SessionStore(settings.session_path)

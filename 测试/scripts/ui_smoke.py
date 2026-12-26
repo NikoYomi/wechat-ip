@@ -43,8 +43,13 @@ def find_browser() -> str | None:
 
 
 @asynccontextmanager
-async def demo_server(scene: str, port: int):
-    env = {**os.environ, "DEMO_SCENE": scene, "DEMO_PORT": str(port)}
+async def demo_server(scene: str, port: int, session: str = "valid"):
+    env = {
+        **os.environ,
+        "DEMO_SCENE": scene,
+        "DEMO_PORT": str(port),
+        "DEMO_SESSION": session,
+    }
     proc = subprocess.Popen(
         [sys.executable, str(SCRIPTS / "demo_server.py")],
         env=env,
@@ -370,6 +375,33 @@ async def run_expired_scene(browser, origin: str) -> None:
     await ctx.close()
 
 
+async def run_expired_session_scene(browser, origin: str) -> None:
+    print("场景：登录已过期告警")
+    ctx = await browser.new_context(viewport={"width": 1440, "height": 1000}, locale="zh-CN")
+    page = await ctx.new_page()
+    errors = attach_error_collectors(page)
+
+    await page.goto(origin + "/", wait_until="networkidle")
+    await page.get_by_role("heading", name="总览").wait_for()
+    banner = page.get_by_role("alert").filter(has_text="登录已失效，请重新扫码")
+    await banner.wait_for()
+    await settle(page, 500)
+    await shot(page, "16-dashboard-session-expired.png")
+
+    # 其它页面同样显示过期告警
+    await page.locator("aside").get_by_role("button", name="应用管理").click()
+    await page.get_by_role("heading", name="应用管理").wait_for()
+    await banner.wait_for()
+    # 从告警条直接打开登录弹窗
+    await banner.get_by_role("button", name="重新扫码登录").click()
+    await page.get_by_role("dialog").wait_for()
+    await page.get_by_role("button", name="关闭登录窗口").click()
+    await page.get_by_role("dialog").wait_for(state="detached")
+
+    assert not errors, f"过期告警场景出现浏览器错误：{errors}"
+    await ctx.close()
+
+
 async def main() -> int:
     executable = find_browser()
     print(f"浏览器：{executable or 'Playwright 自带 Chromium'}")
@@ -386,6 +418,8 @@ async def main() -> int:
                 await run_captcha_scene(browser, origin)
             async with demo_server("expired", 8797) as origin:
                 await run_expired_scene(browser, origin)
+            async with demo_server("qr", 8796, session="expired") as origin:
+                await run_expired_session_scene(browser, origin)
         finally:
             await browser.close()
     print("界面冒烟测试全部通过，截图已保存到 测试/screenshots/")
