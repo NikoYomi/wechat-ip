@@ -14,6 +14,7 @@ FROM python:3.12-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    DEBIAN_FRONTEND=noninteractive \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     WECHATIP_DATA_DIR=/app/data \
     TZ=Asia/Shanghai
@@ -23,8 +24,16 @@ WORKDIR /app
 COPY pyproject.toml ./
 COPY backend ./backend
 
-# 只安装 chromium-headless-shell（比完整 Chromium 小），并清理 apt 缓存
-RUN pip install --no-cache-dir . \
+# Playwright 驱动自带的 node 二进制依赖 libatomic1 / libstdc++6 / libgcc-s1，
+# 但 `playwright install --with-deps chromium-headless-shell` 的依赖清单里没有它们
+# （libatomic1 只出现在 webkit 组），node 启动失败会导致整个 CLI 跑不起来，
+# 所以在运行 playwright 之前先手动安装这几个基础库。
+# 之后 playwright 的 install-deps 会自行执行 apt-get update 并安装 Chromium 所需依赖；
+# 只装 chromium-headless-shell（比完整 Chromium 小），最后清理 apt 缓存。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 libstdc++6 libgcc-s1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir . \
     && python -m playwright install --with-deps chromium-headless-shell \
     && rm -rf /var/lib/apt/lists/* /root/.cache /tmp/*
 
