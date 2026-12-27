@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS kv (
 CREATE TABLE IF NOT EXISTS apps (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     app_id TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     last_status TEXT NOT NULL DEFAULT 'never',
     last_message TEXT NOT NULL DEFAULT '',
@@ -69,11 +70,13 @@ class AppRecord:
     last_run_at: float | None
     last_success_at: float | None
     created_at: float
+    name: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "app_id": self.app_id,
+            "name": self.name,
             "enabled": self.enabled,
             "last_status": self.last_status,
             "last_message": self.last_message,
@@ -84,9 +87,11 @@ class AppRecord:
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> AppRecord:
+        keys = row.keys()
         return cls(
             id=row["id"],
             app_id=row["app_id"],
+            name=(row["name"] or "") if "name" in keys else "",
             enabled=bool(row["enabled"]),
             last_status=row["last_status"],
             last_message=row["last_message"],
@@ -107,7 +112,16 @@ class Database:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.executescript(_SCHEMA)
+            self._migrate()
             self._conn.commit()
+
+    def _migrate(self) -> None:
+        """旧库升级：apps 表补充 name 列（空字符串表示尚未命名）。"""
+        columns = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(apps)").fetchall()
+        }
+        if "name" not in columns:
+            self._conn.execute("ALTER TABLE apps ADD COLUMN name TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         with self._lock:
@@ -163,6 +177,30 @@ class Database:
         with self._lock:
             cur = self._conn.execute(
                 "UPDATE apps SET enabled = ? WHERE app_id = ?", (1 if enabled else 0, app_id)
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute("SELECT * FROM apps WHERE app_id = ?", (app_id,)).fetchone()
+        return AppRecord.from_row(row)
+
+    def set_app_name(self, app_id: str, name: str) -> AppRecord | None:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE apps SET name = ? WHERE app_id = ?", (name, app_id)
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute("SELECT * FROM apps WHERE app_id = ?", (app_id,)).fetchone()
+        return AppRecord.from_row(row)
+
+    def set_app_name_if_empty(self, app_id: str, name: str) -> AppRecord | None:
+        """自动获取的名称只在用户尚未手动命名（name 为空）时写入。"""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE apps SET name = ? WHERE app_id = ? AND (name IS NULL OR name = '')",
+                (name, app_id),
             )
             self._conn.commit()
             if cur.rowcount == 0:
@@ -288,6 +326,16 @@ class Database:
         with self._lock:
             cur = self._conn.execute(
                 "DELETE FROM auth_sessions WHERE expires_at <= ?", (now,)
+            )
+            self._conn.commit()
+        return int(cur.rowcount)
+
+    def rename_sessions_username(self, username: str) -> int:
+        """修改登录用户名后，同步更新所有已登录会话里的用户名（当前会话保持有效）。"""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE auth_sessions SET username = ? WHERE username != ?",
+                (username, username),
             )
             self._conn.commit()
         return int(cur.rowcount)

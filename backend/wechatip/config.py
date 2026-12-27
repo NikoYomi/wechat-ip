@@ -154,6 +154,8 @@ class Settings:
     notify_secret: str = ""
     notify_touser: str = "@all"
     notify_base_url: str = ""
+    # IP 变化并更新成功后是否推送企业微信通知（页面可覆盖）
+    notify_on_ip_update: bool = True
     # 企业微信「接收消息」回调（可选；仅配置后启用 /api/wecom/callback 交互）
     notify_callback_token: str = ""
     notify_callback_aes_key: str = ""
@@ -167,8 +169,9 @@ class Settings:
     # 浏览器页面加载等待（秒）：弱性能 NAS（如 J1900）上企业微信 SPA 渲染很慢
     page_timeout: float = 45.0  # 打开页面 + 等待进入后台/应用页就绪的总预算（超时后重试一次）
     action_timeout: float = 15.0  # 单个页面动作（等配置入口/编辑框/保存后弹窗关闭）的等待预算
-    # 网页登录鉴权：用户名只能来自环境变量；密码只存加盐哈希（首次用初始密码初始化，之后可在页面修改）
-    username: str = "admin"  # WECHATIP_USERNAME
+    # 网页登录鉴权：用户名以此环境变量作为「初始用户名」（首次初始化写入数据库，之后可在页面修改）；
+    # 密码只存加盐哈希（首次用初始密码初始化，之后可在页面修改）
+    username: str = "admin"  # WECHATIP_USERNAME（仅首次初始化作为初始用户名）
     initial_password: str = "admin123456"  # WECHATIP_PASSWORD（仅在还没有自定义密码时用于首次初始化）
     session_ttl: int = 7 * 24 * 3600  # 登录会话有效期（秒，默认 7 天）
     auth_max_fails: int = 5  # 连续失败次数上限，达到后锁定
@@ -292,6 +295,7 @@ class Settings:
             notify_secret=(env.get("WECHATIP_NOTIFY_SECRET") or "").strip(),
             notify_touser=(env.get("WECHATIP_NOTIFY_TOUSER") or "@all").strip() or "@all",
             notify_base_url=(env.get("WECHATIP_NOTIFY_BASE_URL") or "").strip().rstrip("/"),
+            notify_on_ip_update=_parse_bool(env, "WECHATIP_NOTIFY_ON_IP_UPDATE", True),
             notify_callback_token=notify_callback_token,
             notify_callback_aes_key=notify_callback_aes_key,
             notify_max_qr_pushes=notify_max_pushes,

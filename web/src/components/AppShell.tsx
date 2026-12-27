@@ -8,7 +8,6 @@ import {
   IconLogOut,
   IconMoon,
   IconShieldAlert,
-  IconShieldCheck,
   IconSliders,
   IconSun,
   IconUser,
@@ -46,9 +45,12 @@ function SessionChip({ status }: { status: SessionStatus }) {
 function Logo({ compact = false }: { compact?: boolean }) {
   return (
     <div className="flex items-center gap-3">
-      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-accent text-accent-ink">
-        <IconShieldCheck className="h-5 w-5" />
-      </div>
+      <img
+        src="/logo.svg"
+        alt=""
+        aria-hidden="true"
+        className="h-10 w-10 shrink-0 rounded-2xl shadow-[0_12px_28px_-14px_rgba(34,197,94,0.55)]"
+      />
       <div className="leading-tight">
         <p className="text-base font-semibold tracking-tight text-ink">WeChatIP</p>
         {compact ? null : <p className="text-xs text-ink-faint">企业可信 IP 守护</p>}

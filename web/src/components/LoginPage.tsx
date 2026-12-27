@@ -7,7 +7,6 @@ import {
   IconEyeOff,
   IconLock,
   IconMoon,
-  IconShieldCheck,
   IconSun,
   IconUser,
 } from "../icons";
@@ -84,9 +83,11 @@ export function LoginPage({
 
       <main className="relative w-full max-w-sm">
         <div className="mb-6 flex flex-col items-center gap-3 text-center">
-          <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-accent text-accent-ink shadow-[0_18px_40px_-18px_var(--c-accent)]">
-            <IconShieldCheck className="h-7 w-7" />
-          </div>
+          <img
+            src="/logo.svg"
+            alt="WeChatIP Logo"
+            className="h-16 w-16 rounded-[1.15rem] shadow-[0_18px_40px_-18px_var(--c-accent)]"
+          />
           <div>
             <h1 className="text-2xl font-semibold tracking-tight text-ink">WeChatIP</h1>
             <p className="mt-1 text-sm text-ink-muted">企业微信可信 IP 自动维护工具</p>

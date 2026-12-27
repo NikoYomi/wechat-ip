@@ -82,6 +82,7 @@ export interface NotifySettingsPatch {
   base_url?: string;
   callback_token?: string;
   callback_aes_key?: string;
+  notify_on_ip_update?: boolean;
 }
 
 export interface SettingsPatch {
@@ -120,6 +121,12 @@ export interface ChangePasswordPayload {
   confirm_password: string;
 }
 
+export interface ChangeUsernameResult {
+  ok: boolean;
+  username: string;
+  message: string;
+}
+
 let unauthorizedHandler: (() => void) | null = null;
 
 /** 注册「会话失效（401）」回调：App 用它自动回到登录页。 */
@@ -137,6 +144,11 @@ export const api = {
   authLogout: () => request<{ ok: boolean }>("/auth/logout", { method: "POST" }),
   changePassword: (payload: ChangePasswordPayload) =>
     request<ChangePasswordResult>("/auth/password", { method: "POST", body: payload }),
+  updateUsername: (username: string) =>
+    request<ChangeUsernameResult>("/auth/username", {
+      method: "POST",
+      body: { username },
+    }),
   status: () => request<StatusResponse>("/status"),
   apps: () => request<AppRecord[]>("/apps"),
   addApp: (input: string) => request<AppRecord>("/apps", { method: "POST", body: { input } }),
@@ -146,6 +158,11 @@ export const api = {
     request<AppRecord>(`/apps/${encodeURIComponent(appId)}`, {
       method: "PATCH",
       body: { enabled },
+    }),
+  setAppName: (appId: string, name: string) =>
+    request<AppRecord>(`/apps/${encodeURIComponent(appId)}`, {
+      method: "PATCH",
+      body: { name },
     }),
   deleteApp: (appId: string) =>
     request<{ ok: boolean; message: string }>(`/apps/${encodeURIComponent(appId)}`, {

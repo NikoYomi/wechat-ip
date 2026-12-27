@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import time
@@ -104,7 +105,8 @@ def create_app(
             poll_interval=notify_poll_interval,
         )
         scheduler.on_session_invalid = notify.handle_session_invalid
-        wecom_callback = WeComCallbackService(db, notify, actual_login)
+        scheduler.on_ip_updated = notify.handle_ip_updated
+        wecom_callback = WeComCallbackService(db, notify, actual_login, scheduler=scheduler)
         checker = version_checker or VersionChecker(
             current_version=get_version(),
             update_url=settings.update_url or None,
@@ -136,6 +138,11 @@ def create_app(
         finally:
             with contextlib.suppress(Exception):
                 await wecom_callback.shutdown()
+            for task in list(getattr(app.state, "app_name_tasks", set()) or set()):
+                task.cancel()
+            for task in list(getattr(app.state, "app_name_tasks", set()) or set()):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
             with contextlib.suppress(Exception):
                 await notify.shutdown()
             await scheduler.stop()

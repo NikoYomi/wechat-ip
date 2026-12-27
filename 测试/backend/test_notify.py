@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from fakes import FakeAutomation, FakeDetector, FakeNotifyLogin
+from fakes import FakeAutomation, FakeDetector, FakeNotifyLogin, ok_detection
 from mock_wecom import PNG_BYTES
 from mock_wecom_api import MockWecomApiServer, MockWecomApiState
 from wechatip.config import Settings
@@ -29,6 +29,7 @@ from wechatip.notify import (
     public_notify_settings,
 )
 from wechatip.session import SessionStore
+from wechatip.wecom import UpdateResult
 
 pytestmark = pytest.mark.asyncio
 
@@ -986,3 +987,175 @@ class TestNotifyApi:
         assert decode_qr_data_url("data:image/png,abc") is None
         assert decode_qr_data_url("not-a-data-url") is None
         assert decode_qr_data_url(None) is None
+
+
+# ============================ IP 变化并更新成功通知（0.1.5） ============================
+
+
+async def ip_notify_env(tmp_path, mock_origin: str, **overrides):
+    kwargs = dict(
+        session_cookie="sid-valid",
+        notify_enabled=True,
+        notify_corpid=CORPID,
+        notify_agent_id=AGENT,
+        notify_secret=SECRET,
+        notify_touser="@all",
+        notify_base_url=BASE,
+    )
+    kwargs.update(overrides)
+    return notify_api_env(tmp_path, mock_origin, **kwargs)
+
+
+async def wait_startup_keepalive(env):
+    await eventually(
+        lambda: env.automation.keepalive_calls >= 1 and not env.app.state.scheduler.busy,
+        message="启动保活完成",
+    )
+
+
+class TestIpUpdateNotify:
+    pytestmark = pytest.mark.asyncio
+
+    async def test_ip_change_update_success_sends_message_once(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with await ip_notify_env(tmp_path, origin) as env:
+            await wait_startup_keepalive(env)
+            await env.client.post("/api/apps", json={"input": "1000002"})
+            await env.client.post("/api/apps", json={"input": "2000003"})
+            env.db.set_app_name("1000002", "影视插件")
+            env.db.set_app_name("2000003", "消息助手")
+            env.db.set_kv("last_ip", "198.51.100.7")
+            env.db.set_kv("last_synced_ip", "198.51.100.7")
+            env.detector.result = ok_detection("203.0.113.5")
+
+            res = await env.app.state.scheduler.run_ip_check()
+            assert res["ok"] is True and res["changed"] is True
+            await eventually(lambda: len(state.texts()) == 1, message="IP 变更通知")
+            msg = state.texts()[0]
+            assert "🌐 公网 IP 已变化并更新完成" in msg
+            assert "旧 IP：198.51.100.7" in msg and "新 IP：203.0.113.5" in msg
+            assert "🕒 时间：" in msg
+            assert "✅ 已更新：" in msg
+            assert "影视插件（1000002）" in msg and "消息助手（2000003）" in msg
+            assert "❌ 失败" not in msg
+            assert any("已推送公网 IP 变更通知" in m for m in event_messages(env.db))
+
+            # 再次检测：IP 没变化 → 不发
+            res2 = await env.app.state.scheduler.run_ip_check()
+            assert res2["changed"] is False
+            await asyncio.sleep(0.15)
+            assert len(state.texts()) == 1
+
+            # 手动更新流程但 IP 没变化 → 不发
+            await env.app.state.scheduler.run_update_all()
+            await asyncio.sleep(0.15)
+            assert len(state.texts()) == 1
+
+            # 同一新 IP 即使再次被判定变化，也只通知一次（去重标记）
+            env.db.set_kv("last_ip", "198.51.100.7")
+            env.db.set_kv("last_synced_ip", "198.51.100.7")
+            res3 = await env.app.state.scheduler.run_ip_check()
+            assert res3["changed"] is True and res3["ok"] is True
+            await asyncio.sleep(0.15)
+            assert len(state.texts()) == 1
+            assert env.db.get_kv("notify_last_ip_notified") == "203.0.113.5"
+
+    async def test_partial_failure_message_lists_ok_and_fail(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with await ip_notify_env(tmp_path, origin) as env:
+            await wait_startup_keepalive(env)
+            await env.client.post("/api/apps", json={"input": "1000002"})
+            await env.client.post("/api/apps", json={"input": "2000003"})
+            env.db.set_app_name("2000003", "消息助手")
+            env.automation.results["2000003"] = UpdateResult(False, "保存后配置弹窗未关闭")
+            env.db.set_kv("last_ip", "198.51.100.7")
+            env.db.set_kv("last_synced_ip", "198.51.100.7")
+            env.detector.result = ok_detection("203.0.113.5")
+
+            res = await env.app.state.scheduler.run_ip_check()
+            assert res["ok"] is False  # 整体部分失败
+            await eventually(lambda: len(state.texts()) == 1, message="部分失败也发通知")
+            msg = state.texts()[0]
+            assert "✅ 已更新：" in msg and "1000002" in msg
+            assert "❌ 失败：" in msg and "消息助手（2000003）" in msg
+            assert "保存后配置弹窗未关闭" in msg
+            assert "旧 IP：198.51.100.7" in msg
+
+    async def test_all_failed_sends_nothing(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with await ip_notify_env(tmp_path, origin) as env:
+            await wait_startup_keepalive(env)
+            await env.client.post("/api/apps", json={"input": "1000002"})
+            env.automation.results["1000002"] = UpdateResult(False, "保存失败")
+            env.db.set_kv("last_ip", "198.51.100.7")
+            env.db.set_kv("last_synced_ip", "198.51.100.7")
+            env.detector.result = ok_detection("203.0.113.5")
+
+            res = await env.app.state.scheduler.run_ip_check()
+            assert res["ok"] is False and res["changed"] is True
+            await asyncio.sleep(0.15)
+            assert state.texts() == []
+            assert env.db.get_kv("notify_last_ip_notified") is None
+            assert not any("已推送公网 IP 变更通知" in m for m in event_messages(env.db))
+
+    async def test_switch_off_sends_nothing(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with await ip_notify_env(tmp_path, origin, notify_on_ip_update=False) as env:
+            await wait_startup_keepalive(env)
+            await env.client.post("/api/apps", json={"input": "1000002"})
+            env.db.set_kv("last_ip", "198.51.100.7")
+            env.db.set_kv("last_synced_ip", "198.51.100.7")
+            env.detector.result = ok_detection("203.0.113.5")
+            res = await env.app.state.scheduler.run_ip_check()
+            assert res["ok"] is True
+            await asyncio.sleep(0.15)
+            assert state.texts() == []
+            # 通过设置接口关闭开关也生效（默认开启 → PATCH false）
+            assert env.notify.public_settings()["notify_on_ip_update"] is False
+            assert env.notify.config().notify_on_ip_update is False
+
+    async def test_switch_patch_off_and_env_default(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with await ip_notify_env(tmp_path, origin) as env:
+            await wait_startup_keepalive(env)
+            pub = env.notify.public_settings()
+            assert pub["notify_on_ip_update"] is True
+            res = await env.client.patch("/api/settings", json={"notify": {"notify_on_ip_update": False}})
+            assert res.status_code == 200, res.text
+            assert res.json()["notify"]["notify_on_ip_update"] is False
+            assert env.notify.config().notify_on_ip_update is False
+            bad = await env.client.patch("/api/settings", json={"notify": {"notify_on_ip_update": "maybe"}})
+            assert bad.status_code == 422  # 类型校验拒绝非布尔输入
+            with pytest.raises(ValueError) as exc_info:
+                await env.notify.update_config({"notify_on_ip_update": "yes"})
+            assert "布尔" in str(exc_info.value)
+            env_on = load_notify_config(
+                Settings(data_dir=tmp_path / "x", notify_on_ip_update=False), env.db
+            )
+            assert env_on.notify_on_ip_update is False
+
+    async def test_notify_disabled_sends_nothing(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with await ip_notify_env(tmp_path, origin, notify_enabled=False) as env:
+            await asyncio.sleep(0.05)
+            await env.client.post("/api/apps", json={"input": "1000002"})
+            env.db.set_kv("last_ip", "198.51.100.7")
+            env.db.set_kv("last_synced_ip", "198.51.100.7")
+            env.detector.result = ok_detection("203.0.113.5")
+            res = await env.app.state.scheduler.run_ip_check()
+            assert res["ok"] is True
+            await asyncio.sleep(0.15)
+            assert state.texts() == []
+
+    async def test_env_default_for_notify_on_ip_update(self, tmp_path):
+        settings = Settings.from_env({"WECHATIP_DATA_DIR": str(tmp_path / "d")})
+        assert settings.notify_on_ip_update is True
+        settings_off = Settings.from_env(
+            {"WECHATIP_DATA_DIR": str(tmp_path / "d2"), "WECHATIP_NOTIFY_ON_IP_UPDATE": "0"}
+        )
+        assert settings_off.notify_on_ip_update is False
+        with pytest.raises(ValueError) as exc_info:
+            Settings.from_env(
+                {"WECHATIP_DATA_DIR": str(tmp_path / "d3"), "WECHATIP_NOTIFY_ON_IP_UPDATE": "maybe"}
+            )
+        assert "WECHATIP_NOTIFY_ON_IP_UPDATE" in str(exc_info.value)

@@ -50,6 +50,7 @@ export interface NotifySettingsInfo {
   has_callback_token: boolean;
   has_callback_aes_key: boolean;
   callback_configured: boolean;
+  notify_on_ip_update: boolean;
   max_qr_pushes: number;
   min_interval: number;
   active: boolean;
@@ -84,6 +85,7 @@ export interface StatusResponse {
 export interface AppRecord {
   id: number;
   app_id: string;
+  name: string;
   enabled: boolean;
   last_status: AppStatus;
   last_message: string;

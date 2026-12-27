@@ -444,7 +444,7 @@ export function Dashboard({
         </div>
 
         {apps === null ? (
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+          <div className="grid gap-3 md:grid-cols-2">
             {[0, 1, 2].map((index) => (
               <Skeleton key={index} className="h-28" />
             ))}
@@ -463,7 +463,7 @@ export function Dashboard({
             />
           </Card>
         ) : (
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+          <div className="grid gap-3 md:grid-cols-2">
             {apps.map((app) => {
               const meta = appStatusMeta(app.last_status);
               return (
@@ -471,10 +471,20 @@ export function Dashboard({
                   key={app.app_id}
                   className={`p-4 ${app.enabled ? "" : "opacity-60"}`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="min-w-0 truncate font-mono text-sm font-semibold text-ink">
-                      {app.app_id}
-                    </span>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p
+                        className={`truncate text-sm font-semibold tracking-tight ${
+                          app.name ? "text-ink" : "text-ink-faint"
+                        }`}
+                        title={app.name || undefined}
+                      >
+                        {app.name || "未命名应用"}
+                      </p>
+                      <p className="mt-0.5 font-mono text-xs text-ink-muted">
+                        应用编号：{app.app_id}
+                      </p>
+                    </div>
                     <StatusPill tone={meta.tone} icon={meta.icon}>
                       {meta.label}
                     </StatusPill>

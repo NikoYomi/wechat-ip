@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import { api, errorMessage } from "../api";
 import { useToast } from "../components/Toast";
@@ -21,11 +21,14 @@ import {
   IconCheckCircle,
   IconClock,
   IconInfo,
+  IconPencil,
   IconPlus,
   IconTrash,
   IconXCircle,
 } from "../icons";
 import type { AppBatchResult, AppRecord, AppStatus } from "../types";
+
+const APP_NAME_MAX_LEN = 64;
 
 function appStatusMeta(status: AppStatus): { label: string; tone: Tone } {
   switch (status) {
@@ -54,9 +57,31 @@ export function AppsPage({
   const [result, setResult] = useState<AppBatchResult | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
+  const [nameEditId, setNameEditId] = useState<string | null>(null);
+  const [nameDraft, setNameDraft] = useState("");
+  const [nameError, setNameError] = useState<string | null>(null);
+  const [nameSaving, setNameSaving] = useState(false);
+  const refreshTimers = useRef<number[]>([]);
+
+  useEffect(() => {
+    return () => {
+      for (const timer of refreshTimers.current) window.clearTimeout(timer);
+      refreshTimers.current = [];
+    };
+  }, []);
 
   const preview = previewAppBatch(input);
   const hasInput = input.trim() !== "";
+
+  const scheduleNameRefresh = () => {
+    // 后端在添加后后台尝试读取应用名称：稍后自动刷新几次，名称出现后即可展示
+    for (const delay of [900, 2500]) {
+      const timer = window.setTimeout(() => {
+        void onChanged();
+      }, delay);
+      refreshTimers.current.push(timer);
+    }
+  };
 
   const handleAdd = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -74,6 +99,7 @@ export function AppsPage({
       if (res.added.length > 0) {
         setInput("");
         pushToast("success", res.summary);
+        scheduleNameRefresh();
       } else if (res.invalid.length > 0 && res.skipped.length === 0) {
         pushToast("error", res.summary);
       } else {
@@ -106,11 +132,40 @@ export function AppsPage({
       await api.deleteApp(appId);
       pushToast("success", `已删除应用 ${appId}`);
       setConfirmId(null);
+      if (nameEditId === appId) setNameEditId(null);
       await onChanged();
     } catch (err) {
       pushToast("error", errorMessage(err));
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const startEditName = (app: AppRecord) => {
+    setNameEditId(app.app_id);
+    setNameDraft(app.name || "");
+    setNameError(null);
+  };
+
+  const handleNameSubmit = async (event: FormEvent<HTMLFormElement>, app: AppRecord) => {
+    event.preventDefault();
+    const next = nameDraft.trim();
+    if (next.length > APP_NAME_MAX_LEN) {
+      setNameError(`应用名称过长（最多 ${APP_NAME_MAX_LEN} 个字符）`);
+      return;
+    }
+    setNameSaving(true);
+    setNameError(null);
+    try {
+      await api.setAppName(app.app_id, next);
+      pushToast("success", next ? "应用名称已保存" : "已清空应用名称");
+      setNameEditId(null);
+      setNameDraft("");
+      await onChanged();
+    } catch (err) {
+      setNameError(errorMessage(err));
+    } finally {
+      setNameSaving(false);
     }
   };
 
@@ -124,7 +179,7 @@ export function AppsPage({
       <Card className="p-5 sm:p-6">
         <form onSubmit={handleAdd} className="space-y-2.5" noValidate>
           <label htmlFor="app-input" className="block text-sm font-medium text-ink">
-            应用地址或应用 ID
+            应用管理页地址或应用 ID
           </label>
           <div className="flex flex-col gap-2.5 sm:flex-row sm:items-start">
             <textarea
@@ -134,8 +189,9 @@ export function AppsPage({
               autoComplete="off"
               spellCheck={false}
               placeholder={
-                "例如：1000002, 1000003\n" +
-                "或粘贴多个应用管理页地址：#apps/modApiApp/1000004"
+                "两种写法都可以：\n" +
+                "① 应用 ID：例如 1000002, 1000003\n" +
+                "② 完整应用管理页地址：https://work.weixin.qq.com/wework_admin/frame#apps/modApiApp/1000004"
               }
               value={input}
               onChange={(event) => {
@@ -144,7 +200,7 @@ export function AppsPage({
               }}
               aria-describedby="app-input-help"
               aria-invalid={error ? true : undefined}
-              className="focus-ring min-h-[5.5rem] w-full min-w-0 flex-1 resize-y rounded-xl border border-line bg-surface-raised px-3.5 py-2.5 font-mono text-[13px] leading-relaxed text-ink placeholder:font-sans placeholder:text-ink-faint"
+              className="focus-ring min-h-[6rem] w-full min-w-0 flex-1 resize-y rounded-xl border border-line bg-surface-raised px-3.5 py-2.5 font-mono text-[13px] leading-relaxed text-ink placeholder:font-sans placeholder:text-ink-faint"
             />
             <Button
               type="submit"
@@ -157,12 +213,12 @@ export function AppsPage({
               添加应用
             </Button>
           </div>
-          <p id="app-input-help" className="text-xs text-ink-muted">
-            支持<b className="font-medium text-ink">一次输入多个</b>：用英文/中文逗号（, ，）、分号（; ；）、顿号（、）、空格或换行分隔；每个可以是纯应用 ID（4–20 位数字）或完整应用管理页地址（含{" "}
+          <p id="app-input-help" className="text-xs leading-relaxed text-ink-muted">
+            支持<b className="font-medium text-ink">一次输入多个</b>：每个可以是纯应用 ID（4–20 位数字）或完整应用管理页地址（含{" "}
             <code className="rounded bg-ink/5 px-1 py-0.5 font-mono text-[11px]">
               #apps/modApiApp/&lt;应用ID&gt;
             </code>
-            ），系统自动规范化；重复的会自动跳过，无效项会逐条提示原因。
+            ），用英文/中文逗号（, ，）、分号（; ；）、顿号（、）、空格或换行分隔；重复的自动跳过，无效项逐条提示原因。添加后会自动尝试读取应用名称，读取不到时可以在卡片上手动「编辑名称」。
           </p>
           <p className="min-h-5 text-xs text-ink-muted" aria-live="polite">
             {preview.ids.length > 0 ? (
@@ -256,103 +312,187 @@ export function AppsPage({
         </div>
 
         {apps === null ? (
-          <div className="space-y-3">
-            <Skeleton className="h-28" />
-            <Skeleton className="h-28" />
+          <div className="grid gap-4 md:grid-cols-2">
+            <Skeleton className="h-40" />
+            <Skeleton className="h-40" />
           </div>
         ) : apps.length === 0 ? (
           <Card>
             <EmptyState
               icon={<IconApps className="h-5 w-5" />}
               title="还没有添加应用"
-              description="在企业微信管理后台打开「应用管理」→ 选择自建应用，复制页面地址或 URL 末尾的应用 ID，粘贴到上方输入框即可（支持一次粘贴多个）。"
+              description="把企业微信自建应用的完整管理页地址，或应用 ID（如 1000002），粘贴到上方输入框即可（支持一次粘贴多个、自动尝试读取应用名称）。"
             />
           </Card>
         ) : (
-          <ul className="space-y-3">
+          <ul className="grid gap-4 md:grid-cols-2">
             {apps.map((app) => {
               const meta = appStatusMeta(app.last_status);
               const busy = busyId === app.app_id;
               const confirming = confirmId === app.app_id;
+              const editingName = nameEditId === app.app_id;
               return (
                 <li
                   key={app.app_id}
-                  className={`card flex flex-col gap-4 p-5 sm:flex-row sm:items-start sm:justify-between ${
-                    app.enabled ? "" : "opacity-70"
-                  }`}
+                  className={`card flex flex-col gap-3 p-5 ${app.enabled ? "" : "opacity-70"}`}
                 >
-                  <div className="min-w-0 flex-1 space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-base font-semibold tracking-tight text-ink">
-                        {app.app_id}
-                      </span>
-                      <StatusPill
-                        tone={meta.tone}
-                        icon={
-                          meta.tone === "ok" ? (
-                            <IconCheckCircle className="h-3.5 w-3.5" />
-                          ) : meta.tone === "danger" ? (
-                            <IconXCircle className="h-3.5 w-3.5" />
-                          ) : (
-                            <IconClock className="h-3.5 w-3.5" />
-                          )
-                        }
-                      >
-                        {meta.label}
-                      </StatusPill>
-                      {!app.enabled ? <span className="chip">已停用</span> : null}
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      {editingName ? (
+                        <form
+                          onSubmit={(event) => void handleNameSubmit(event, app)}
+                          className="space-y-2"
+                          noValidate
+                        >
+                          <label
+                            htmlFor={`app-name-${app.app_id}`}
+                            className="block text-xs font-medium text-ink-muted"
+                          >
+                            应用名称（留空表示不命名）
+                          </label>
+                          <div className="flex flex-col gap-2 sm:flex-row">
+                            <input
+                              id={`app-name-${app.app_id}`}
+                              name="name"
+                              type="text"
+                              autoComplete="off"
+                              spellCheck={false}
+                              maxLength={APP_NAME_MAX_LEN}
+                              placeholder="例如：影视插件"
+                              value={nameDraft}
+                              onChange={(event) => {
+                                setNameDraft(event.target.value);
+                                setNameError(null);
+                              }}
+                              aria-label={`应用 ${app.app_id} 名称`}
+                              className="focus-ring h-10 w-full min-w-0 rounded-xl border border-line bg-surface-raised px-3 text-sm text-ink placeholder:text-ink-faint"
+                            />
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <Button
+                                type="submit"
+                                variant="primary"
+                                size="sm"
+                                loading={nameSaving}
+                                disabled={nameSaving}
+                              >
+                                保存名称
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                disabled={nameSaving}
+                                onClick={() => {
+                                  setNameEditId(null);
+                                  setNameError(null);
+                                }}
+                              >
+                                取消
+                              </Button>
+                            </div>
+                          </div>
+                          <p className="font-mono text-[11px] text-ink-faint">
+                            应用编号：{app.app_id}
+                          </p>
+                          {nameError ? <InlineError>{nameError}</InlineError> : null}
+                        </form>
+                      ) : (
+                        <>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`truncate text-base font-semibold tracking-tight ${
+                                app.name ? "text-ink" : "text-ink-faint"
+                              }`}
+                              title={app.name || undefined}
+                            >
+                              {app.name || "未命名应用"}
+                            </span>
+                            {!app.enabled ? <span className="chip">已停用</span> : null}
+                          </div>
+                          <p className="mt-0.5 font-mono text-xs text-ink-muted">
+                            应用编号：{app.app_id}
+                          </p>
+                        </>
+                      )}
                     </div>
-                    <p className="text-sm leading-relaxed text-ink-muted [overflow-wrap:anywhere]">
-                      {app.last_message ||
-                        (app.last_status === "never" ? "尚未更新过可信 IP" : "没有详细信息")}
-                    </p>
-                    <p className="text-xs text-ink-faint">
-                      最近尝试：{timeAgo(app.last_run_at, nowSec)} · 最近成功：
-                      {timeAgo(app.last_success_at, nowSec)}
-                    </p>
+                    <StatusPill
+                      tone={meta.tone}
+                      icon={
+                        meta.tone === "ok" ? (
+                          <IconCheckCircle className="h-3.5 w-3.5" />
+                        ) : meta.tone === "danger" ? (
+                          <IconXCircle className="h-3.5 w-3.5" />
+                        ) : (
+                          <IconClock className="h-3.5 w-3.5" />
+                        )
+                      }
+                    >
+                      {meta.label}
+                    </StatusPill>
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-2 sm:flex-col sm:items-end">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-xs text-ink-muted">
-                        {app.enabled ? "已启用" : "已停用"}
-                      </span>
-                      <Toggle
-                        checked={app.enabled}
-                        onChange={(next) => void handleToggle(app, next)}
-                        label={`${app.enabled ? "停用" : "启用"}应用 ${app.app_id}`}
-                        disabled={busy}
-                      />
-                    </div>
-                    {confirming ? (
+                  <p className="min-h-[2.5rem] text-sm leading-relaxed text-ink-muted [overflow-wrap:anywhere]">
+                    {app.last_message ||
+                      (app.last_status === "never" ? "尚未更新过可信 IP" : "没有详细信息")}
+                  </p>
+                  <p className="text-xs text-ink-faint">
+                    最近尝试：{timeAgo(app.last_run_at, nowSec)} · 最近成功：
+                    {timeAgo(app.last_success_at, nowSec)}
+                  </p>
+
+                  <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={busy || editingName || nameSaving}
+                      onClick={() => startEditName(app)}
+                      icon={<IconPencil className="h-3.5 w-3.5" />}
+                      aria-label={`编辑应用名称 ${app.app_id}`}
+                    >
+                      编辑名称
+                    </Button>
+                    <div className="flex flex-wrap items-center gap-2">
                       <div className="flex items-center gap-1.5">
-                        <Button
-                          variant="danger"
-                          size="sm"
-                          loading={busy}
-                          onClick={() => void handleDelete(app.app_id)}
-                        >
-                          确认删除
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
+                        <span className="text-xs text-ink-muted">
+                          {app.enabled ? "已启用" : "已停用"}
+                        </span>
+                        <Toggle
+                          checked={app.enabled}
+                          onChange={(next) => void handleToggle(app, next)}
+                          label={`${app.enabled ? "停用" : "启用"}应用 ${app.app_id}`}
                           disabled={busy}
-                          onClick={() => setConfirmId(null)}
-                        >
-                          取消
-                        </Button>
+                        />
                       </div>
-                    ) : (
-                      <IconButton
-                        label={`删除应用 ${app.app_id}`}
-                        tone="danger"
-                        disabled={busy}
-                        onClick={() => setConfirmId(app.app_id)}
-                      >
-                        <IconTrash className="h-4 w-4" />
-                      </IconButton>
-                    )}
+                      {confirming ? (
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            variant="danger"
+                            size="sm"
+                            loading={busy}
+                            onClick={() => void handleDelete(app.app_id)}
+                          >
+                            确认删除
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={busy}
+                            onClick={() => setConfirmId(null)}
+                          >
+                            取消
+                          </Button>
+                        </div>
+                      ) : (
+                        <IconButton
+                          label={`删除应用 ${app.app_id}`}
+                          tone="danger"
+                          disabled={busy}
+                          onClick={() => setConfirmId(app.app_id)}
+                        >
+                          <IconTrash className="h-4 w-4" />
+                        </IconButton>
+                      )}
+                    </div>
                   </div>
                 </li>
               );

@@ -69,6 +69,19 @@ FRAME_BODY_HINTS: tuple[str, ...] = (
 APP_BODY_HINTS: tuple[str, ...] = ("企业可信IP", "企业可信 IP", "可信IP")
 APP_ERROR_HINTS: tuple[str, ...] = ("应用不存在", "没有权限", "无权限", "已被禁用")
 
+# 应用详情页里的应用名称（不同版本页面结构可能不同，多个候选依次尝试；
+# 取不到时返回 None，由用户手动命名）。
+APP_NAME_SELECTORS: tuple[str, ...] = (
+    ".js_appName",
+    ".app_name",
+    ".app-name",
+    ".app_detail_name",
+    ".app-detail-name",
+    "[class*='appName']",
+    "[class*='app_name']",
+)
+APP_NAME_MAX_LEN = 64
+
 # 应用详情页「企业可信IP」的「配置」入口（参考插件已验证的 XPath）。
 CONFIG_LINK_XPATH = (
     "//div[contains(@class,'js_show_ipConfig_dialog')]"
@@ -112,6 +125,14 @@ def scrub_message(text: str, limit: int = 300) -> str:
     if len(cleaned) > limit:
         cleaned = cleaned[: limit - 1] + "…"
     return cleaned
+
+
+def clean_app_name(text: Any) -> str:
+    """规范化从页面读到的应用名称：压空白、去首尾引号、限长，空则返回空串。"""
+    cleaned = " ".join(str(text or "").split()).strip("\"'“”‘’")
+    if not cleaned:
+        return ""
+    return cleaned[:APP_NAME_MAX_LEN]
 
 
 class SessionExpiredError(Exception):
@@ -418,6 +439,86 @@ class WeComAutomation:
                 ts=ts,
             )
         raise SessionCheckInconclusive(detail)
+
+    # ---------- 读取应用名称（尽力而为，失败返回 None 不阻塞添加） ----------
+    async def _read_app_name(self, page: Any) -> str | None:
+        from playwright.async_api import Error as PlaywrightError
+
+        for selector in APP_NAME_SELECTORS:
+            try:
+                locator = page.locator(selector).first
+                if await locator.count() == 0:
+                    continue
+                info = await locator.evaluate(
+                    "el => ({tag: el.tagName || '', value: el.value == null ? '' : String(el.value),"
+                    " text: el.innerText || el.textContent || '',"
+                    " visible: !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)})"
+                )
+                tag = str(info.get("tag") or "").upper()
+                value = str(info.get("value") or "")
+                text = str(info.get("text") or "")
+                raw = value if tag in ("INPUT", "TEXTAREA") and value.strip() else text
+                if not raw.strip() and not info.get("visible"):
+                    continue
+                if not info.get("visible") and tag not in ("INPUT", "TEXTAREA"):
+                    continue
+                name = clean_app_name(raw)
+                if name:
+                    return name
+            except PlaywrightError:
+                continue
+        return None
+
+    async def fetch_app_name(self, app_id: str, *, timeout_ms: int | None = None) -> str | None:
+        """打开应用详情页读取应用名称（已登录且页面可读时）。
+
+        任何失败（未登录、超时、页面改版、网络错误）都返回 None，不抛异常，
+        由调用方决定稍后重试或让用户手动命名。
+        """
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
+
+        storage_state = self.session.load()
+        if storage_state is None:
+            return None
+        context = await self.browser.new_context(storage_state=storage_state)
+        try:
+            page = await context.new_page()
+            page.on("dialog", _auto_accept_dialog)
+            budget = self.page_timeout_ms if timeout_ms is None else max(500, int(timeout_ms))
+            try:
+                await page.goto(
+                    app_admin_url(self.settings.wecom_origin, app_id),
+                    wait_until="domcontentloaded",
+                    timeout=budget,
+                )
+            except PlaywrightTimeoutError:
+                return None
+            except PlaywrightError:
+                return None
+            state = await wait_page_ready(page, want="app", timeout_ms=budget)
+            if state == "login_required":
+                self.mark_expired()
+                return None
+            if state != "ready":
+                return None
+            # 页面加载过程中可能轮换 cookie：及时落盘（与 update_app 一致）
+            try:
+                fresh_state = await context.storage_state()
+                if fresh_state.get("cookies"):
+                    self.save_session(fresh_state)
+            except PlaywrightError:
+                pass
+            try:
+                return await self._read_app_name(page)
+            except Exception:  # noqa: BLE001 - 读取名称失败不影响主流程
+                return None
+        except Exception:  # noqa: BLE001 - 尽力而为，不向调用方抛错
+            return None
+        finally:
+            try:
+                await context.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     # ---------- 更新应用可信 IP ----------
     async def _visible_error_text(self, page: Any) -> str:

@@ -1,11 +1,13 @@
 """网页登录鉴权：加盐密码哈希、随机会话 token、登录失败限流。
 
-- 用户名只能来自环境变量 ``WECHATIP_USERNAME``（默认 admin），不能在页面修改。
+- 用户名：环境变量 ``WECHATIP_USERNAME`` 只作为**初始用户名**（首次初始化时写入数据库，
+  默认 admin）；之后以数据库里保存的用户名为准（可在页面修改，重启/升级保持）。
 - 密码：首次初始化时把初始密码（``WECHATIP_PASSWORD`` 或默认 ``admin123456``）
   以 PBKDF2-HMAC-SHA256 + 随机盐存成哈希（不落明文）；之后可在页面修改，改为新哈希，
   不再回退默认/初始密码。
 - 会话：登录成功生成随机 token 放进 HttpOnly Cookie；服务端只保存 token 的 SHA-256 哈希。
 - 改密码：当前会话保持有效，其它已登录会话全部失效。
+- 改用户名：当前与其它已登录会话保持有效，下一次登录需使用新用户名。
 - 登录限流：按 IP 与账号分别计数，连续失败达到上限后锁定一段时间（内存计数，重启清零）。
 """
 
@@ -14,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import math
+import re
 import secrets
 import time
 from collections.abc import Callable
@@ -27,6 +30,18 @@ COOKIE_NAME = "wechatip_session"
 PASSWORD_ALGO = "pbkdf2_sha256"
 PASSWORD_MIN_LENGTH = 8
 PASSWORD_MAX_LENGTH = 128
+AUTH_USERNAME_KV_KEY = "auth_username"
+USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_.@-]{1,64}$")
+
+
+def validate_username(value: str) -> str:
+    """校验并规范化用户名（字母/数字/_.@-，1–64 位）；不合法抛中文错误。"""
+    text = (value or "").strip() if isinstance(value, str) else ""
+    if not text:
+        raise AuthError("用户名不能为空")
+    if not USERNAME_PATTERN.fullmatch(text):
+        raise AuthError("用户名只能包含字母、数字及 _ . @ -，长度 1–64 位")
+    return text
 
 
 class AuthError(Exception):
@@ -170,20 +185,36 @@ class AuthService:
 
     @property
     def username(self) -> str:
+        stored = self.db.get_kv(AUTH_USERNAME_KV_KEY)
+        if isinstance(stored, str) and stored.strip():
+            return stored.strip()
         return self.settings.username
 
     # ---------- 密码 ----------
     def ensure_initialized(self) -> None:
-        """没有密码记录时，用初始密码（WECHATIP_PASSWORD 或默认 admin123456）生成哈希。
+        """首次初始化：把初始用户名（WECHATIP_USERNAME，默认 admin）与初始密码哈希落库。
 
-        只发生一次：已有自定义/初始哈希后不再受环境变量影响。
+        只发生一次：已有自定义/初始记录后不再受环境变量影响。
         """
+        stored_username = self.db.get_kv(AUTH_USERNAME_KV_KEY)
+        if not isinstance(stored_username, str) or not stored_username.strip():
+            self.db.set_kv(AUTH_USERNAME_KV_KEY, self.settings.username)
         if self.db.get_password_record() is not None:
             return
         record = hash_password(
             self.settings.initial_password, iterations=self.settings.pbkdf2_iterations
         )
         self.db.set_password_record(updated_at=self.now(), **record)
+
+    def rename_username(self, new_username: str) -> tuple[str, str]:
+        """修改登录用户名（当前会话保持有效，已有会话同步显示新用户名）。"""
+        normalized = validate_username(new_username)
+        old = self.username
+        if normalized == old:
+            return old, normalized
+        self.db.set_kv(AUTH_USERNAME_KV_KEY, normalized)
+        self.db.rename_sessions_username(normalized)
+        return old, normalized
 
     def _password_record(self) -> dict[str, Any]:
         record = self.db.get_password_record()

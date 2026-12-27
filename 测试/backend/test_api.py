@@ -104,6 +104,7 @@ class TestHealthAndStatus:
                 "has_callback_token": False,
                 "has_callback_aes_key": False,
                 "callback_configured": False,
+                "notify_on_ip_update": True,
                 "max_qr_pushes": 5,
                 "min_interval": 30,
                 "active": False,
@@ -186,6 +187,89 @@ class TestAppsApi:
             messages = [e["message"] for e in env.db.list_events(limit=50)]
             assert any("停用" in m for m in messages)
             assert any("删除" in m for m in messages)
+
+    async def test_app_name_auto_fetch_and_manual_edit(self, tmp_path):
+        async def wait_name_tasks(env):
+            tasks = list(getattr(env.app.state, "app_name_tasks", set()) or set())
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        async with make_api(tmp_path) as env:
+            env.automation.app_names["1000002"] = "影视插件"
+            res = await env.client.post("/api/apps", json={"input": "1000002"})
+            assert res.status_code == 201
+            assert res.json()["name"] == ""  # 先添加成功，名称后台补齐
+            await wait_name_tasks(env)
+            assert env.automation.fetch_app_name_calls == ["1000002"]
+            listed = (await env.client.get("/api/apps")).json()
+            assert listed[0]["name"] == "影视插件"
+            assert any(
+                "已自动获取应用 1000002 的名称：影视插件" in e["message"]
+                for e in env.db.list_events(limit=50)
+            )
+
+            # 手动改名：压空白并保存；后台再次自动获取不会覆盖手动名称
+            res = await env.client.patch("/api/apps/1000002", json={"name": "  我的  应用 "})
+            assert res.status_code == 200
+            assert res.json()["name"] == "我的 应用"
+            assert env.db.set_app_name_if_empty("1000002", "自动新名字") is None
+            assert (await env.client.get("/api/apps")).json()[0]["name"] == "我的 应用"
+            assert any(
+                "应用 1000002 名称已更新为「我的 应用」" in e["message"]
+                for e in env.db.list_events(limit=50)
+            )
+
+            # 清空名称后再自动获取可以写入
+            res = await env.client.patch("/api/apps/1000002", json={"name": ""})
+            assert res.status_code == 200 and res.json()["name"] == ""
+            record = env.db.set_app_name_if_empty("1000002", "自动新名字")
+            assert record is not None and record.name == "自动新名字"
+            assert any(
+                "已清空应用 1000002 的名称" in e["message"]
+                for e in env.db.list_events(limit=50)
+            )
+
+    async def test_app_name_fetch_failure_does_not_block_add(self, tmp_path):
+        async with make_api(tmp_path) as env:
+            # 未配置 app_names → 自动获取返回 None，添加照常成功
+            res = await env.client.post("/api/apps", json={"input": "1000002"})
+            assert res.status_code == 201 and res.json()["name"] == ""
+            tasks = list(getattr(env.app.state, "app_name_tasks", set()) or set())
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            listed = (await env.client.get("/api/apps")).json()
+            assert listed[0]["name"] == ""
+            assert not any("已自动获取应用" in e["message"] for e in env.db.list_events(limit=50))
+
+    async def test_batch_add_fetches_names_in_background(self, tmp_path):
+        async with make_api(tmp_path) as env:
+            env.automation.app_names["1000002"] = "影视插件"
+            res = await env.client.post("/api/apps/batch", json={"input": "1000002, 2000003"})
+            assert res.status_code == 200
+            assert [a["app_id"] for a in res.json()["added"]] == ["1000002", "2000003"]
+            tasks = list(getattr(env.app.state, "app_name_tasks", set()) or set())
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            listed = {a["app_id"]: a for a in (await env.client.get("/api/apps")).json()}
+            assert listed["1000002"]["name"] == "影视插件"
+            assert listed["2000003"]["name"] == ""
+            assert sorted(env.automation.fetch_app_name_calls) == ["1000002", "2000003"]
+
+    async def test_patch_app_name_and_enabled_validation(self, tmp_path):
+        async with make_api(tmp_path) as env:
+            await env.client.post("/api/apps", json={"input": "1000002"})
+            assert (await env.client.patch("/api/apps/1000002", json={})).status_code == 400
+            too_long = await env.client.patch("/api/apps/1000002", json={"name": "x" * 65})
+            assert too_long.status_code == 400
+            assert "应用名称过长" in too_long.json()["detail"]
+            missing = await env.client.patch("/api/apps/9999999", json={"name": "不存在"})
+            assert missing.status_code == 404
+            both = await env.client.patch(
+                "/api/apps/1000002", json={"enabled": False, "name": "影视插件"}
+            )
+            assert both.status_code == 200
+            body = both.json()
+            assert body["enabled"] is False and body["name"] == "影视插件"
 
 
 class TestIpApi:

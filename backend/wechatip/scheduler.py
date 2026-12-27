@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import time
 from collections.abc import Callable
@@ -60,6 +61,8 @@ class Scheduler:
         self.next_keepalive_at: float | None = None
         # 会话失效（未登录/过期/更新时被重定向登录页）时的回调，由通知模块挂载
         self.on_session_invalid: Callable[[], Any] | None = None
+        # IP 变化且更新流程结束后的回调（通知模块据此推送「IP 已变化并更新完成」）
+        self.on_ip_updated: Callable[[dict[str, Any]], Any] | None = None
 
         self.ip_check_interval = settings.ip_check_interval
         self.keepalive_interval = settings.keepalive_interval
@@ -219,6 +222,35 @@ class Scheduler:
         except Exception as exc:  # noqa: BLE001
             logger.warning("登录失效回调异常: %s", scrub_message(str(exc), 150))
 
+    async def _fire_ip_updated(self, info: dict[str, Any]) -> None:
+        """IP 变化并更新完成后的回调（通知模块推送）；回调异常不影响更新结果。"""
+        hook = self.on_ip_updated
+        if hook is None:
+            return
+        try:
+            result = hook(info)
+            if inspect.isawaitable(result):
+                await result
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("IP 更新通知回调异常: %s", scrub_message(str(exc), 150))
+
+    async def _notify_ip_update_if_needed(
+        self, *, changed: bool, previous_ip: str, ip_text: str, results: list[dict]
+    ) -> None:
+        """IP 确实发生变化且至少一个应用更新成功时才触发通知钩子。"""
+        if not changed or not results:
+            return
+        if not any(isinstance(r, dict) and r.get("ok") for r in results):
+            return
+        await self._fire_ip_updated(
+            {
+                "old_ip": previous_ip,
+                "new_ip": ip_text,
+                "changed": True,
+                "results": [dict(r) for r in results],
+            }
+        )
+
     async def _detect_and_store(self) -> tuple[IpDetection | None, dict]:
         ts = self.now()
         failure_reason = ""
@@ -286,6 +318,7 @@ class Scheduler:
         """检测公网 IP；IP 变化（或上次同步失败）且启用自动更新时同步到所有启用应用。"""
         await self._acquire()
         try:
+            previous_ip = str(self.db.get_kv("last_ip") or "")
             detection, payload = await self._detect_and_store()
             if detection is None:
                 return payload
@@ -297,7 +330,12 @@ class Scheduler:
             ):
                 enabled_apps = [a for a in self.db.list_apps() if a.enabled]
                 if enabled_apps:
-                    update_result = await self._run_update_locked(detection.ips, payload["ip_text"])
+                    update_result = await self._run_update_locked(
+                        detection.ips,
+                        payload["ip_text"],
+                        previous_ip=previous_ip,
+                        changed=bool(payload["changed"]),
+                    )
                     payload["results"] = update_result["results"]
                     payload["session_expired"] = update_result.get("session_expired", False)
                     payload["ok"] = update_result["ok"]
@@ -310,14 +348,27 @@ class Scheduler:
         """立即检测公网 IP 并更新所有已启用应用的可信 IP。"""
         await self._acquire()
         try:
+            previous_ip = str(self.db.get_kv("last_ip") or "")
             detection, payload = await self._detect_and_store()
             if detection is None:
                 return payload
-            return await self._run_update_locked(detection.ips, payload["ip_text"])
+            return await self._run_update_locked(
+                detection.ips,
+                payload["ip_text"],
+                previous_ip=previous_ip,
+                changed=bool(payload["changed"]),
+            )
         finally:
             self._run_lock.release()
 
-    async def _run_update_locked(self, ips: list[str], ip_text: str) -> dict:
+    async def _run_update_locked(
+        self,
+        ips: list[str],
+        ip_text: str,
+        *,
+        previous_ip: str = "",
+        changed: bool = False,
+    ) -> dict:
         enabled_apps = [a for a in self.db.list_apps() if a.enabled]
         if not enabled_apps:
             ts = self.now()
@@ -402,12 +453,52 @@ class Scheduler:
         else:
             failed = [r["app_id"] for r in results if not r["ok"]]
             msg = f"部分应用更新失败：{'、'.join(failed)}" if failed else "未执行更新"
+        await self._notify_ip_update_if_needed(
+            changed=changed,
+            previous_ip=previous_ip,
+            ip_text=ip_text,
+            results=results,
+        )
         return {
             "ok": all_ok,
             "message": msg,
             "results": results,
             "session_expired": session_expired,
         }
+
+    async def check_session_for_command(self) -> dict[str, Any]:
+        """供企业微信回调「登录」命令使用：立即检查一次 Cookie 是否有效。
+
+        返回 {"status": "valid"|"expired"|"inconclusive"|"busy", "detail": str}。
+        与定时保活共用同一互斥锁；不自动触发登录失效通知（由调用方决定推送方式）。
+        """
+        if self._run_lock.locked():
+            return {"status": "busy", "detail": "已有任务正在执行"}
+        result: dict[str, Any] = {"status": "expired", "detail": ""}
+        async with self._run_lock:
+            try:
+                ok = await self.automation.keepalive()
+            except SessionCheckInconclusive as exc:
+                detail = scrub_message(str(exc), 150)
+                logger.warning("会话检查未完成: %s", detail)
+                result = {"status": "inconclusive", "detail": detail}
+            except Exception as exc:  # noqa: BLE001
+                detail = scrub_message(str(exc), 150)
+                logger.warning("会话检查异常: %s", detail)
+                self.db.add_event(
+                    "warning", "login", "会话状态检查异常：" + detail, ts=self.now()
+                )
+                result = {"status": "inconclusive", "detail": detail}
+            else:
+                if ok:
+                    result = {"status": "valid", "detail": ""}
+                else:
+                    status = str(self.db.get_kv("session_status") or "")
+                    result = {
+                        "status": "expired",
+                        "detail": "尚未登录" if status == "none" else "",
+                    }
+        return result
 
     async def run_keepalive(self) -> bool:
         if self._run_lock.locked():

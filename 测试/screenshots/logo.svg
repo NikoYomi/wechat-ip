@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="WeChatIP">
+  <defs>
+    <linearGradient id="bg" x1="8" y1="4" x2="56" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1c3d66"/>
+      <stop offset="0.55" stop-color="#10233d"/>
+      <stop offset="1" stop-color="#081321"/>
+    </linearGradient>
+    <linearGradient id="shield" x1="17" y1="13" x2="47" y2="53" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4ade80"/>
+      <stop offset="0.55" stop-color="#22c55e"/>
+      <stop offset="1" stop-color="#15803d"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="17" y1="12" x2="35" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.42"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <!-- 深蓝圆角底（与面板暗色主题一致） -->
+  <rect x="1" y="1" width="62" height="62" rx="15" fill="url(#bg)"/>
+  <rect x="1" y="1" width="62" height="62" rx="15" fill="none" stroke="#94a3b8" stroke-opacity="0.3" stroke-width="1.5"/>
+  <!-- 绿色盾牌：安全守护 -->
+  <path d="M32 10.2 L49.6 17 V31 C49.6 41.9 42.2 49.4 32 53.2 C21.8 49.4 14.4 41.9 14.4 31 V17 Z" fill="url(#shield)" stroke="#86efac" stroke-opacity="0.6" stroke-width="1.2" stroke-linejoin="round"/>
+  <path d="M32 13.8 L46.2 19.2 V30.8 C46.2 39.7 40.2 46 32 49.6 C23.8 46 17.8 39.7 17.8 30.8 V19.2 Z" fill="none" stroke="#052e16" stroke-opacity="0.32" stroke-width="1.4"/>
+  <path d="M32 12.2 L47.8 18.3 V26.2 C44.2 21.8 38.4 19.2 32 19 C25.6 19.2 19.8 21.8 16.2 26.2 V18.3 Z" fill="url(#shine)"/>
+  <!-- 可信对勾 + 三个网络节点（信任校验 / IP 网络） -->
+  <path d="M23.4 32.6 L29.3 38.5 L41 25.2" fill="none" stroke="#062814" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <g fill="#062814">
+    <circle cx="23.4" cy="32.6" r="3.2"/>
+    <circle cx="29.3" cy="38.5" r="3.2"/>
+    <circle cx="41" cy="25.2" r="3.2"/>
+  </g>
+  <g fill="#86efac">
+    <circle cx="23.4" cy="32.6" r="1.15"/>
+    <circle cx="29.3" cy="38.5" r="1.15"/>
+    <circle cx="41" cy="25.2" r="1.15"/>
+  </g>
+</svg>

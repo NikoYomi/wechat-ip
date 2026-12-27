@@ -8,7 +8,6 @@ import { useToast } from "./components/Toast";
 import { UpdateNotice } from "./components/UpdateNotice";
 import { Button, Spinner } from "./components/ui";
 import { useServerNow, useStatus, useTheme, useVersionInfo } from "./hooks";
-import { IconShieldCheck } from "./icons";
 import { AppsPage } from "./pages/AppsPage";
 import { Dashboard } from "./pages/Dashboard";
 import { EventsPage } from "./pages/EventsPage";
@@ -26,9 +25,7 @@ function tabFromHash(): TabId | null {
 function Splash({ error, onRetry }: { error?: string | null; onRetry?: () => void }) {
   return (
     <div className="flex min-h-dvh flex-col items-center justify-center gap-4 bg-bg px-6 text-center">
-      <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-accent text-accent-ink">
-        <IconShieldCheck className="h-6 w-6" />
-      </div>
+      <img src="/logo.svg" alt="" aria-hidden="true" className="h-12 w-12 rounded-2xl" />
       {error ? (
         <div className="space-y-3">
           <p className="max-w-sm text-sm text-danger">{error}</p>
@@ -112,6 +109,10 @@ export default function App() {
     setAuth({ loading: false, user: null, notice: "已退出登录" });
   }, []);
 
+  const handleUsernameChanged = useCallback((username: string) => {
+    setAuth((prev) => (prev.user ? { ...prev, user: username } : prev));
+  }, []);
+
   if (auth.loading) {
     return <Splash />;
   }
@@ -127,11 +128,11 @@ export default function App() {
   }
   return (
     <AuthedApp
-      key={auth.user}
       username={auth.user}
       theme={theme}
       onToggleTheme={toggleTheme}
       onLogoutAuth={() => void handleAuthLogout()}
+      onUsernameChanged={handleUsernameChanged}
     />
   );
 }
@@ -141,11 +142,13 @@ function AuthedApp({
   theme,
   onToggleTheme,
   onLogoutAuth,
+  onUsernameChanged,
 }: {
   username: string;
   theme: "dark" | "light";
   onToggleTheme: () => void;
   onLogoutAuth: () => void;
+  onUsernameChanged: (username: string) => void;
 }) {
   const pushToast = useToast();
   const [tab, setTab] = useState<TabId>(() => tabFromHash() ?? "dashboard");
@@ -387,6 +390,7 @@ function AuthedApp({
           onCheckVersion={checkVersion}
           username={username}
           onLogoutAuth={onLogoutAuth}
+          onUsernameChanged={onUsernameChanged}
         />
       ) : null}
 

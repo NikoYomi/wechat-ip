@@ -92,7 +92,19 @@ def make_pseudo_qr_png() -> bytes:
 QR_DATA_URL = "data:image/png;base64," + base64.b64encode(make_pseudo_qr_png()).decode("ascii")
 
 
+DEMO_APP_NAMES = {
+    "1000002": "影视插件",
+    "2000003": "消息通知助手",
+    "3000004": "演示应用",
+}
+
+
 class DemoAutomation(FakeAutomation):
+    async def fetch_app_name(self, app_id: str, *, timeout_ms: int | None = None) -> str | None:
+        await asyncio.sleep(0.15)
+        self.fetch_app_name_calls.append(app_id)
+        return DEMO_APP_NAMES.get(app_id)
+
     async def keepalive(self) -> bool:
         await asyncio.sleep(0.05)
         self.keepalive_calls += 1
@@ -194,6 +206,7 @@ def seed(settings: Settings, session_expired: bool = False, notify_enabled: bool
     )
     for app_id in DEMO_APPS:
         db.add_app(app_id)
+        db.set_app_name(app_id, DEMO_APP_NAMES.get(app_id, ""))
     for app_id in DEMO_APPS:
         db.record_app_result(app_id, True, f"可信 IP 已更新：{DEMO_IP}（共 1 个）", ts=now - 42)
     session_status = "expired" if session_expired else "valid"
@@ -229,7 +242,7 @@ def seed(settings: Settings, session_expired: bool = False, notify_enabled: bool
                 "agent_id": 1000002,
                 "secret": "demo-secret-123",
                 "touser": "@all",
-                "base_url": "http://192.0.2.10:8723",
+                "base_url": "http://192.0.2.99:8723",
             },
         )
     db.add_event(
@@ -270,21 +283,21 @@ def main() -> None:
                 "body": "## 更新内容\n- 新增企业微信通知\n- 新增版本检查\n- 其他问题修复",
             }
         )
-        ghcr_state = MockGhcrState(tags=["latest", "sha-abc1234", "0.1.4"])
+        ghcr_state = MockGhcrState(tags=["latest", "sha-abc1234", "0.1.5"])
     elif update_mode == "ghcr":
         # 私有仓库：匿名 GitHub API 404 → 回退到公开 GHCR 标签（无 Release 说明/发布时间）
         github_state = MockGitHubState(status=404)
-        ghcr_state = MockGhcrState(tags=["latest", "sha-abc1234", "0.1.4", "v0.2.0"])
+        ghcr_state = MockGhcrState(tags=["latest", "sha-abc1234", "0.1.5", "v0.2.0"])
     else:
         github_state = MockGitHubState(
             release={
-                "tag_name": "v0.1.4",
-                "html_url": "https://github.com/NikoYomi/wechat-ip/releases/tag/v0.1.4",
+                "tag_name": "v0.1.5",
+                "html_url": "https://github.com/NikoYomi/wechat-ip/releases/tag/v0.1.5",
                 "published_at": "2026-12-26T10:00:00Z",
                 "body": "当前版本",
             }
         )
-        ghcr_state = MockGhcrState(tags=["latest", "sha-abc1234", "0.1.4"])
+        ghcr_state = MockGhcrState(tags=["latest", "sha-abc1234", "0.1.5"])
     github_server = MockGitHubServer(github_state).start()
     ghcr_server = MockGhcrServer(ghcr_state).start()
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -15,18 +16,32 @@ from fakes import FakeAutomation, FakeDetector, FakeLogin
 from mock_wecom_api import MockWecomApiServer, MockWecomApiState
 from wechatip.callback import (
     REPLY_ACK,
+    REPLY_BARE_DIGITS,
+    REPLY_CAPTCHA_FORMAT,
     REPLY_FLOW_ENDED,
-    REPLY_NO_CODE,
+    REPLY_IP_EMPTY,
+    REPLY_LOGIN_BUSY,
+    REPLY_LOGIN_QR_RESENT,
+    REPLY_LOGIN_QR_SENDING,
+    REPLY_LOGIN_TIMEOUT,
+    REPLY_LOGIN_VALID,
+    REPLY_LOGIN_WAIT_CAPTCHA,
     REPLY_NOT_NEEDED,
+    REPLY_UNKNOWN,
     REPLY_WRONG,
+    classify_command,
     extract_captcha_code,
+    looks_like_bare_captcha,
     mask_digits,
+    normalize_command_text,
+    parse_hash_captcha,
     sender_allowed,
 )
 from wechatip.config import Settings
 from wechatip.db import Database
 from wechatip.notify import NOTIFY_KV_KEY, load_notify_config
 from wechatip.session import SessionStore
+from wechatip.wecom import SessionCheckInconclusive
 from wechatip.wecom_crypto import (
     ERR_ILLEGAL_AES_KEY,
     ERR_VALIDATE_CORPID,
@@ -108,6 +123,48 @@ def captcha_calls(login: FakeLogin) -> list[str]:
     return [call[1] for call in login.calls if isinstance(call, tuple) and call[0] == "captcha"]
 
 
+async def eventually(predicate, timeout: float = 5.0, interval: float = 0.02, message: str = "条件"):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = predicate()
+        if inspect.isawaitable(result):
+            result = await result
+        if result:
+            return result
+        await asyncio.sleep(interval)
+    raise AssertionError(f"等待超时：{message}")
+
+
+async def send_text(
+    env, content: str, msg_id: str, *, from_user: str = "zhangsan"
+) -> None:
+    crypto = make_crypto()
+    params, body = build_post(
+        crypto, text_plain_xml(content, from_user=from_user, msg_id=msg_id)
+    )
+    res = await env.anon.post("/api/wecom/callback", params=params, content=body)
+    assert res.status_code == 200
+    await env.callback.wait_idle()
+
+
+def texts_to(state, touser: str) -> list[str]:
+    with state.lock:
+        return [
+            m["text"]["content"]
+            for m in state.messages
+            if m.get("msgtype") == "text" and m.get("touser") == touser
+        ]
+
+
+def messages_to(state, touser: str, msgtype: str | None = None) -> list[dict]:
+    with state.lock:
+        return [
+            m
+            for m in state.messages
+            if m.get("touser") == touser and (msgtype is None or m.get("msgtype") == msgtype)
+        ]
+
+
 @pytest.fixture
 def mock_api():
     state = MockWecomApiState(corpid=CORPID, secret=SECRET, agent_id=AGENT)
@@ -166,6 +223,7 @@ async def callback_env(tmp_path, mock_origin: str, *, login=None, **overrides):
                     client=client,
                     db=db,
                     login=fake_login,
+                    automation=automation,
                     callback=app.state.wecom_callback,
                     settings=settings,
                     notify=app.state.notify,
@@ -399,28 +457,91 @@ class TestAesAndCrypto:
     @pytest.mark.parametrize(
         ("content", "expected"),
         [
-            ("123456", "123456"),
-            ("123456?", "123456"),
-            ("123456？", "123456"),
-            (" 123456 \n", "123456"),
-            ("验证码是654321，请查收", "654321"),
-            ("1234", "1234"),
-            ("12345678", "12345678"),
-            ("1234 567890", "567890"),  # 多个数字优先 6 位
-            ("123456 7890", "123456"),
-            ("1234567 890123", "890123"),
-            ("510010?", "510010"),
-            ("510010？谢谢", "510010"),
-            ("123", None),
-            ("123456789", None),  # 9 位不是有效验证码
-            ("abc1234def123456", "123456"),
-            ("没有数字", None),
+            ("#123456", "123456"),
+            ("#123456?", "123456"),
+            ("#123456？", "123456"),
+            ("# 123456", "123456"),
+            ("  #123456  \n", "123456"),
+            ("＃123456", "123456"),
+            ("＃ 123456？", "123456"),
+            ("#1234", "1234"),
+            ("#12345678", "12345678"),
+            ("#123", None),
+            ("#123456789", None),
+            ("123456", None),
+            ("验证码 123456", None),
+            ("# 123 456", None),
+            ("#abc123", None),
             ("", None),
-            ("123 456", None),
         ],
     )
-    def test_extract_captcha_code(self, content, expected):
+    def test_parse_hash_captcha(self, content, expected):
+        is_hash, code = parse_hash_captcha(content)
+        normalized = content.strip().replace("＃", "#")
+        assert is_hash is normalized.startswith("#")
+        assert code == expected
         assert extract_captcha_code(content) == expected
+
+    def test_parse_hash_captcha_non_hash_input(self):
+        for content in ("123456", "123456?", "验证码 #123456", "", "   "):
+            is_hash, code = parse_hash_captcha(content)
+            assert is_hash is False and code is None
+
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            ("123456", True),
+            (" 123456 ", True),
+            ("123456?", True),
+            ("123456？", True),
+            ("1234", True),
+            ("12345678", True),
+            ("123", False),
+            ("123456789", False),
+            ("#123456", False),
+            ("验证码 123456", False),
+            ("", False),
+        ],
+    )
+    def test_looks_like_bare_captcha(self, content, expected):
+        assert looks_like_bare_captcha(content) is expected
+
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            ("登录", "login"),
+            (" 登录！", "login"),
+            ("登陆", "login"),
+            ("登", "login"),
+            ("微信登录", "login"),
+            ("重新登录", "login"),
+            ("登录检查", "login"),
+            ("检查登录状态", "login"),
+            ("帮我登录一下？", "login"),
+            ("LOGIN? 登录", "login"),
+            ("IP", "ip"),
+            ("ip", "ip"),
+            (" 查看IP ", "ip"),
+            ("查看ip", "ip"),
+            ("当前IP", "ip"),
+            ("查IP", "ip"),
+            ("我的IP", "ip"),
+            ("IP地址", "ip"),
+            ("查看IP地址", "ip"),
+            ("查一下ip？", "ip"),
+            ("#123456", None),
+            ("123456", None),
+            ("今天天气怎么样", None),
+            ("", None),
+        ],
+    )
+    def test_classify_command(self, content, expected):
+        assert classify_command(content) == expected
+
+    def test_normalize_command_text(self):
+        assert normalize_command_text("  重新登陆！！") == "重新登录"
+        assert normalize_command_text(" 查看 IP ？") == "查看ip"
+        assert normalize_command_text("＃123456") == "#123456"
 
     def test_sender_allowed(self):
         assert sender_allowed("@all", "anyone")
@@ -595,7 +716,7 @@ class TestCallbackMessages:
             crypto = make_crypto()
             params, body = build_post(
                 crypto,
-                text_plain_xml("510010?", from_user="zhangsan", msg_id="111"),
+                text_plain_xml("#510010?", from_user="zhangsan", msg_id="111"),
             )
             res = await env.anon.post("/api/wecom/callback", params=params, content=body)
             assert res.status_code == 200
@@ -618,11 +739,11 @@ class TestCallbackMessages:
     @pytest.mark.parametrize(
         ("content", "expected"),
         [
-            ("123456", "123456"),
-            ("123456?", "123456"),
-            ("123456？", "123456"),
-            ("验证码 654321 谢谢", "654321"),
-            ("12 3456 78", "3456"),
+            ("#123456", "123456"),
+            ("#123456?", "123456"),
+            ("#123456？", "123456"),
+            ("# 123456", "123456"),
+            ("＃654321", "654321"),
         ],
     )
     async def test_supported_captcha_formats(self, tmp_path, mock_api, content, expected):
@@ -638,12 +759,12 @@ class TestCallbackMessages:
             await env.callback.wait_idle()
             assert captcha_calls(env.login) == [expected]
 
-    async def test_prefers_six_digit_captcha(self, tmp_path, mock_api):
+    async def test_hash_captcha_submits_expected_code(self, tmp_path, mock_api):
         state, origin = mock_api
         async with callback_env(tmp_path, origin) as env:
             crypto = make_crypto()
             env.login.set_need_captcha()
-            params, body = build_post(crypto, text_plain_xml("1234 567890", msg_id="9002"))
+            params, body = build_post(crypto, text_plain_xml("#567890", msg_id="9002"))
             await env.anon.post("/api/wecom/callback", params=params, content=body)
             await env.callback.wait_idle()
             assert captcha_calls(env.login) == ["567890"]
@@ -653,7 +774,7 @@ class TestCallbackMessages:
         async with callback_env(tmp_path, origin) as env:
             crypto = make_crypto()
             env.login.set_need_captcha()
-            params, body = build_post(crypto, text_plain_xml("000000", msg_id="222"))
+            params, body = build_post(crypto, text_plain_xml("#000000", msg_id="222"))
             res = await env.anon.post("/api/wecom/callback", params=params, content=body)
             assert res.status_code == 200
             await env.callback.wait_idle()
@@ -671,18 +792,18 @@ class TestCallbackMessages:
         async with callback_env(tmp_path, origin) as env:
             crypto = make_crypto()
             env.login.set_need_captcha()
-            params, body = build_post(crypto, text_plain_xml("000000", msg_id="301"))
+            params, body = build_post(crypto, text_plain_xml("#000000", msg_id="301"))
             await env.anon.post("/api/wecom/callback", params=params, content=body)
             await env.callback.wait_idle()
             # 新消息（新 MsgId）里的正确验证码可以再次提交
-            params, body = build_post(crypto, text_plain_xml("654321", msg_id="302"))
+            params, body = build_post(crypto, text_plain_xml("#654321", msg_id="302"))
             await env.anon.post("/api/wecom/callback", params=params, content=body)
             await env.callback.wait_idle()
             assert captcha_calls(env.login) == ["000000", "654321"]
             assert env.login.to_public()["state"] == "success"
             assert state.texts() == [REPLY_ACK, REPLY_WRONG, REPLY_ACK]
 
-    async def test_no_digits_replies_hint_without_submit(self, tmp_path, mock_api):
+    async def test_unknown_text_with_need_captcha_replies_guide(self, tmp_path, mock_api):
         state, origin = mock_api
         async with callback_env(tmp_path, origin) as env:
             crypto = make_crypto()
@@ -692,7 +813,10 @@ class TestCallbackMessages:
             assert res.status_code == 200
             await env.callback.wait_idle()
             assert captcha_calls(env.login) == []
-            assert state.texts() == [REPLY_NO_CODE]
+            assert state.texts() == [REPLY_UNKNOWN]
+            assert "小的不太明白" in state.texts()[0]
+            assert "登录" in state.texts()[0] and "查看IP" in state.texts()[0]
+            assert "#123456" in state.texts()[0]
             assert env.login.to_public()["state"] == "need_captcha"
 
     async def test_not_waiting_for_captcha_replies_hint_without_state_change(self, tmp_path, mock_api):
@@ -700,7 +824,7 @@ class TestCallbackMessages:
         async with callback_env(tmp_path, origin) as env:
             crypto = make_crypto()
             assert env.login.to_public()["state"] == "idle"
-            params, body = build_post(crypto, text_plain_xml("123456", msg_id="501"))
+            params, body = build_post(crypto, text_plain_xml("#123456", msg_id="501"))
             res = await env.anon.post("/api/wecom/callback", params=params, content=body)
             assert res.status_code == 200
             await env.callback.wait_idle()
@@ -711,7 +835,7 @@ class TestCallbackMessages:
             # 二维码等待中（qr_pending）也不应改变状态
             await env.login.start()
             assert env.login.to_public()["state"] == "qr_pending"
-            params, body = build_post(crypto, text_plain_xml("123456", msg_id="502"))
+            params, body = build_post(crypto, text_plain_xml("#123456", msg_id="502"))
             await env.anon.post("/api/wecom/callback", params=params, content=body)
             await env.callback.wait_idle()
             assert env.login.to_public()["state"] == "qr_pending"
@@ -723,7 +847,7 @@ class TestCallbackMessages:
             crypto = make_crypto()
             env.login.set_need_captcha()
             params, body = build_post(
-                crypto, text_plain_xml("123456", from_user="mallory", msg_id="601")
+                crypto, text_plain_xml("#123456", from_user="mallory", msg_id="601")
             )
             res = await env.anon.post("/api/wecom/callback", params=params, content=body)
             assert res.status_code == 200
@@ -735,7 +859,7 @@ class TestCallbackMessages:
 
             # 列表里的接收人可以正常提交
             params, body = build_post(
-                crypto, text_plain_xml("123456", from_user="bob", msg_id="602")
+                crypto, text_plain_xml("#123456", from_user="bob", msg_id="602")
             )
             await env.anon.post("/api/wecom/callback", params=params, content=body)
             await env.callback.wait_idle()
@@ -749,7 +873,7 @@ class TestCallbackMessages:
             crypto = make_crypto()
             env.login.set_need_captcha()
             params, body = build_post(
-                crypto, text_plain_xml("654321", from_user="anyone123", msg_id="610")
+                crypto, text_plain_xml("#654321", from_user="anyone123", msg_id="610")
             )
             await env.anon.post("/api/wecom/callback", params=params, content=body)
             await env.callback.wait_idle()
@@ -763,7 +887,7 @@ class TestCallbackMessages:
             env.login.set_need_captcha()
             params, body = build_post(
                 crypto,
-                text_plain_xml("123456", msg_id="701", agent_id="999999"),
+                text_plain_xml("#123456", msg_id="701", agent_id="999999"),
             )
             res = await env.anon.post("/api/wecom/callback", params=params, content=body)
             assert res.status_code == 200
@@ -775,7 +899,7 @@ class TestCallbackMessages:
 
             # 匹配的 AgentID 正常处理
             params, body = build_post(
-                crypto, text_plain_xml("123456", msg_id="702", agent_id=str(AGENT))
+                crypto, text_plain_xml("#123456", msg_id="702", agent_id=str(AGENT))
             )
             await env.anon.post("/api/wecom/callback", params=params, content=body)
             await env.callback.wait_idle()
@@ -787,7 +911,7 @@ class TestCallbackMessages:
             crypto = make_crypto()
             env.login.set_need_captcha()
             params, body = build_post(
-                crypto, text_plain_xml("123456", msg_id="710", agent_id="")
+                crypto, text_plain_xml("#123456", msg_id="710", agent_id="")
             )
             await env.anon.post("/api/wecom/callback", params=params, content=body)
             await env.callback.wait_idle()
@@ -798,7 +922,7 @@ class TestCallbackMessages:
         async with callback_env(tmp_path, origin) as env:
             crypto = make_crypto()
             env.login.set_need_captcha()
-            params, body = build_post(crypto, text_plain_xml("123456", msg_id="801"))
+            params, body = build_post(crypto, text_plain_xml("#123456", msg_id="801"))
             res1 = await env.anon.post("/api/wecom/callback", params=params, content=body)
             await env.callback.wait_idle()
             assert res1.status_code == 200
@@ -814,7 +938,7 @@ class TestCallbackMessages:
             assert state.texts() == [REPLY_ACK]
 
             # 不同 MsgId 正常处理
-            params, body = build_post(crypto, text_plain_xml("654321", msg_id="802"))
+            params, body = build_post(crypto, text_plain_xml("#654321", msg_id="802"))
             await env.anon.post("/api/wecom/callback", params=params, content=body)
             await env.callback.wait_idle()
             assert captcha_calls(env.login) == ["123456", "654321"]
@@ -842,7 +966,7 @@ class TestCallbackMessages:
             crypto = make_crypto()
             env.login.set_need_captcha()
             params, body = build_post(
-                crypto, text_plain_xml("123456", msg_id="1001"), signature="f" * 40
+                crypto, text_plain_xml("#123456", msg_id="1001"), signature="f" * 40
             )
             res = await env.anon.post("/api/wecom/callback", params=params, content=body)
             assert res.status_code == 403
@@ -858,7 +982,7 @@ class TestCallbackMessages:
         state, origin = mock_api
         async with callback_env(tmp_path, origin) as env:
             other = make_crypto(token="OtherToken456")
-            params, body = build_post(other, text_plain_xml("123456", msg_id="1002"))
+            params, body = build_post(other, text_plain_xml("#123456", msg_id="1002"))
             res = await env.anon.post("/api/wecom/callback", params=params, content=body)
             assert res.status_code == 403
 
@@ -868,7 +992,7 @@ class TestCallbackMessages:
             crypto = make_crypto()
             params, body = build_post(
                 crypto,
-                text_plain_xml("123456", msg_id="1003", to_user="wwothercorp"),
+                text_plain_xml("#123456", msg_id="1003", to_user="wwothercorp"),
                 receiveid="wwothercorp",
             )
             res = await env.anon.post("/api/wecom/callback", params=params, content=body)
@@ -916,7 +1040,7 @@ class TestCallbackMessages:
             tmp_path, origin, notify_callback_token="", notify_callback_aes_key=""
         ) as env:
             crypto = make_crypto()
-            params, body = build_post(crypto, text_plain_xml("123456", msg_id="1101"))
+            params, body = build_post(crypto, text_plain_xml("#123456", msg_id="1101"))
             res = await env.anon.post("/api/wecom/callback", params=params, content=body)
             assert res.status_code == 403
             assert any("未配置回调" in m for m in event_messages(env.db))
@@ -927,7 +1051,7 @@ class TestCallbackMessages:
         async with callback_env(tmp_path, origin) as env:
             crypto = make_crypto()
             env.login.set_need_captcha()
-            params, body = build_post(crypto, text_plain_xml("123456", msg_id="1201"))
+            params, body = build_post(crypto, text_plain_xml("#123456", msg_id="1201"))
             res = await env.anon.post("/api/wecom/callback", params=params, content=body)
             assert res.status_code == 200
             await env.callback.wait_idle()
@@ -951,7 +1075,7 @@ class TestCallbackMessages:
         slow_login.set_need_captcha()
         async with callback_env(tmp_path, origin, login=slow_login) as env:
             crypto = make_crypto()
-            params, body = build_post(crypto, text_plain_xml("123456", msg_id="1301"))
+            params, body = build_post(crypto, text_plain_xml("#123456", msg_id="1301"))
             started = time.perf_counter()
             res = await env.anon.post("/api/wecom/callback", params=params, content=body)
             elapsed = time.perf_counter() - started
@@ -985,6 +1109,231 @@ class TestCallbackMessages:
             assert CB_TOKEN not in joined
             assert CB_AES not in joined
             assert "echo-" not in joined
+
+
+
+class TestCallbackCommands:
+    pytestmark = pytest.mark.asyncio
+
+    # ---------- 「登录」命令 ----------
+    async def test_login_command_valid_cookie_replies_ok(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            env.db.set_kv("session_keepalive_at", 1700000000)
+            await send_text(env, "登录", "2001")
+            assert env.automation.keepalive_calls == 1
+            texts = texts_to(state, "zhangsan")
+            assert len(texts) == 1
+            assert REPLY_LOGIN_VALID in texts[0]
+            assert "最近保活：" in texts[0] and "2023-11-1" in texts[0]
+            assert state.cards() == [] and state.images() == []
+            assert env.login.calls == []
+
+    @pytest.mark.parametrize("content", ["登陆", "登", " 微信登录？", "重新登录！", "检查登录状态", "帮我登录一下"])
+    async def test_login_command_keyword_variants(self, tmp_path, mock_api, content):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            await send_text(env, content, "2002")
+            assert env.automation.keepalive_calls == 1
+            texts = texts_to(state, "zhangsan")
+            assert len(texts) == 1 and REPLY_LOGIN_VALID in texts[0]
+
+    async def test_login_command_invalid_triggers_qr_pushed_to_sender(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin, notify_touser="alice|zhangsan") as env:
+            env.automation.keepalive_ok = False
+            await send_text(env, "登录", "2010", from_user="zhangsan")
+            assert env.automation.keepalive_calls == 1
+            assert env.login.calls.count("start") == 1
+
+            await eventually(
+                lambda: messages_to(state, "zhangsan", "image"), message="二维码图片消息"
+            )
+            assert messages_to(state, "zhangsan", "textcard"), "应发送登录提示文字卡片"
+            card = messages_to(state, "zhangsan", "textcard")[0]
+            assert card["textcard"]["title"] == "WeChatIP 登录已失效"
+            assert len(messages_to(state, "zhangsan", "image")) == 1
+            texts = texts_to(state, "zhangsan")
+            assert any(REPLY_LOGIN_QR_SENDING in t for t in texts)
+            # 定向发送：只发给发消息的用户，而不是接收人列表里的其它成员
+            assert messages_to(state, "alice") == []
+            assert any("检测到登录失效" in m for m in event_messages(env.db))
+
+    async def test_login_command_reuses_existing_qr_without_regenerating(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            pub = await env.login.start()
+            assert pub["state"] == "qr_pending"
+            assert env.login.calls.count("start") == 1
+            env.automation.keepalive_ok = False
+            await send_text(env, "登录", "2020")
+            await eventually(
+                lambda: messages_to(state, "zhangsan", "image"), message="复用已有二维码推送"
+            )
+            assert env.login.calls.count("start") == 1  # 没有重新生成二维码
+            assert messages_to(state, "zhangsan", "textcard")
+            texts = texts_to(state, "zhangsan")
+            assert any(REPLY_LOGIN_QR_RESENT in t for t in texts)
+
+    async def test_login_command_while_waiting_captcha(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            env.login.set_need_captcha()
+            await send_text(env, "登录", "2030")
+            assert env.automation.keepalive_calls == 0
+            assert texts_to(state, "zhangsan") == [REPLY_LOGIN_WAIT_CAPTCHA]
+            assert state.cards() == [] and state.images() == []
+            assert env.login.to_public()["state"] == "need_captcha"
+
+    async def test_login_command_inconclusive_check(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            env.automation.keepalive_exception = SessionCheckInconclusive("页面加载超时")
+            await send_text(env, "登录", "2040")
+            assert texts_to(state, "zhangsan") == [REPLY_LOGIN_TIMEOUT]
+            assert env.login.calls == []
+            assert state.cards() == [] and state.images() == []
+
+    async def test_login_command_rate_limited(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            await send_text(env, "登录", "2051")
+            await send_text(env, "登录", "2052")
+            assert env.automation.keepalive_calls == 1
+            assert len(texts_to(state, "zhangsan")) == 1
+            # 冷却结束后可以再次检查
+            env.callback._last_login_command_at = env.callback.now() - 100
+            await send_text(env, "登录", "2053")
+            assert env.automation.keepalive_calls == 2
+            assert len(texts_to(state, "zhangsan")) == 2
+
+    async def test_login_command_unauthorized_sender_ignored(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin, notify_touser="alice") as env:
+            await send_text(env, "登录", "2060", from_user="mallory")
+            assert env.automation.keepalive_calls == 0
+            assert state.messages == []
+
+    # ---------- 「IP」命令 ----------
+    async def test_ip_command_synced(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            env.db.set_kv("last_ip", "203.0.113.5")
+            env.db.set_kv("last_check_at", 1700000000)
+            env.db.set_kv("last_check_ok", True)
+            env.db.set_kv("last_synced_ip", "203.0.113.5")
+            env.db.set_kv("last_update_at", 1700000100)
+            env.db.set_kv("last_update_ok", True)
+            env.db.add_app("1000002")
+            env.db.set_app_name("1000002", "影视插件")
+            env.db.record_app_result("1000002", True, "可信 IP 已更新", ts=1700000100)
+            env.db.add_app("2000003")
+            env.db.record_app_result("2000003", False, "失败原因", ts=1700000100)
+            await send_text(env, "查看IP", "3001")
+            texts = texts_to(state, "zhangsan")
+            assert len(texts) == 1
+            text = texts[0]
+            assert "🌐 当前公网 IP：203.0.113.5" in text
+            assert "🕒 上次检测：" in text and "2023-11-1" in text
+            assert "✅ 已更新到最新，无需操作" in text
+            assert "📦 已启用应用：2 个" in text
+            assert "✅ 正常 1" in text and "❌ 失败 1" in text
+            assert "影视插件（1000002）" in text
+            assert "2000003" in text
+            assert env.automation.keepalive_calls == 0
+            assert env.login.calls == []
+
+    async def test_ip_command_unsynced(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            env.db.set_kv("last_ip", "203.0.113.5")
+            env.db.set_kv("last_check_at", 1700000000)
+            env.db.set_kv("last_synced_ip", "198.51.100.7")
+            env.db.set_kv("last_update_at", 1700000100)
+            env.db.set_kv("last_update_ok", False)
+            env.db.set_kv("last_check_ok", False)
+            await send_text(env, "ip", "3002")
+            text = texts_to(state, "zhangsan")[0]
+            assert "⚠️ 当前 IP 尚未同步" in text
+            assert "📌 上次已同步 IP：198.51.100.7" in text
+            assert "存在失败" in text
+            assert "⚠️ 上次检测失败" in text
+            assert "📦 还没有启用任何应用" in text
+
+    async def test_ip_command_no_ip_yet(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            await send_text(env, "我的IP", "3003")
+            assert texts_to(state, "zhangsan") == [REPLY_IP_EMPTY]
+            assert "还没有检测到公网 IP" in REPLY_IP_EMPTY
+
+    @pytest.mark.parametrize("content", ["IP", "当前IP", "查IP", "IP地址", "查看IP地址"])
+    async def test_ip_command_keyword_variants(self, tmp_path, mock_api, content):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            env.db.set_kv("last_ip", "203.0.113.5")
+            env.db.set_kv("last_synced_ip", "203.0.113.5")
+            await send_text(env, content, "3004")
+            texts = texts_to(state, "zhangsan")
+            assert len(texts) == 1 and "203.0.113.5" in texts[0]
+
+    # ---------- 验证码 # 格式与兜底 ----------
+    @pytest.mark.parametrize("content", ["123456", "123456?", "1234"])
+    async def test_bare_digits_when_waiting_captcha_reply_hash_hint(self, tmp_path, mock_api, content):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            env.login.set_need_captcha()
+            await send_text(env, content, "4001")
+            assert captcha_calls(env.login) == []
+            assert texts_to(state, "zhangsan") == [REPLY_BARE_DIGITS]
+            assert "#123456" in REPLY_BARE_DIGITS
+            assert env.login.to_public()["state"] == "need_captcha"
+
+    async def test_bare_digits_when_not_waiting_falls_back_to_guide(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            await send_text(env, "123456", "4002")
+            assert texts_to(state, "zhangsan") == [REPLY_UNKNOWN]
+            assert captcha_calls(env.login) == []
+
+    async def test_hash_captcha_when_not_waiting_replies_not_needed(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            await send_text(env, "#123456", "4003")
+            assert texts_to(state, "zhangsan") == [REPLY_NOT_NEEDED]
+            assert captcha_calls(env.login) == []
+            assert env.login.to_public()["state"] == "idle"
+
+    @pytest.mark.parametrize("content", ["#123", "#abc", "#123456789", "# 12 34"])
+    async def test_malformed_hash_captcha_when_waiting(self, tmp_path, mock_api, content):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            env.login.set_need_captcha()
+            await send_text(env, content, "4004")
+            assert texts_to(state, "zhangsan") == [REPLY_CAPTCHA_FORMAT]
+            assert captcha_calls(env.login) == []
+
+    async def test_unknown_message_replies_friendly_guide(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            await send_text(env, "今天天气怎么样呀", "4005")
+            texts = texts_to(state, "zhangsan")
+            assert texts == [REPLY_UNKNOWN]
+            for expected in ("小的不太明白", "「登录」", "「查看IP」", "#123456"):
+                assert expected in REPLY_UNKNOWN
+            assert "🤖" in REPLY_UNKNOWN and "🔐" in REPLY_UNKNOWN and "🌐" in REPLY_UNKNOWN
+            assert captcha_calls(env.login) == []
+            assert env.automation.keepalive_calls == 0
+
+    async def test_replies_to_sender_only_for_allowed_list(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin, notify_touser="alice|bob") as env:
+            await send_text(env, "查看IP", "4006", from_user="bob")
+            assert len(texts_to(state, "bob")) == 1
+            assert texts_to(state, "alice") == []
+            await send_text(env, "查看IP", "4007", from_user="mallory")
+            assert len(texts_to(state, "bob")) == 1
+            assert messages_to(state, "mallory") == []
 
 
 # ============================ 配置 / 环境变量 / 设置接口 ============================

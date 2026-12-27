@@ -311,3 +311,58 @@ class TestSessionStore:
         assert store.delete() is True
         assert store.delete() is False
         assert store.load() is None
+
+
+class TestAppNameStorageAndMigration:
+    def test_default_notify_on_ip_update_enabled(self, tmp_path):
+        assert Settings.from_env({"WECHATIP_DATA_DIR": str(tmp_path / "d")}).notify_on_ip_update is True
+
+    def test_old_apps_table_gets_name_column(self, tmp_path):
+        import sqlite3
+
+        path = tmp_path / "old.db"
+        conn = sqlite3.connect(path)
+        conn.executescript(
+            """
+            CREATE TABLE apps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                app_id TEXT NOT NULL UNIQUE,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_status TEXT NOT NULL DEFAULT 'never',
+                last_message TEXT NOT NULL DEFAULT '',
+                last_run_at REAL,
+                last_success_at REAL,
+                created_at REAL NOT NULL
+            );
+            INSERT INTO apps (app_id, enabled, created_at) VALUES ('1000002', 1, 1.0);
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        db = Database(path)
+        try:
+            apps = db.list_apps()
+            assert [a.app_id for a in apps] == ["1000002"]
+            assert apps[0].name == ""
+            assert db.set_app_name("1000002", "影视插件").name == "影视插件"
+            assert db.set_app_name_if_empty("1000002", "别的名字") is None
+            assert db.get_app("1000002").name == "影视插件"
+            assert db.set_app_name("1000002", "").name == ""
+            assert db.set_app_name_if_empty("1000002", "自动名").name == "自动名"
+            assert db.set_app_name("9999999", "x") is None
+            assert db.set_app_name_if_empty("9999999", "x") is None
+        finally:
+            db.close()
+
+    def test_rename_sessions_username_updates_active_sessions(self, tmp_path):
+        db = Database(tmp_path / "db.sqlite")
+        try:
+            db.add_session("hash-a", "boss", 1.0, 9999999999.0)
+            db.add_session("hash-b", "boss", 2.0, 9999999999.0)
+            assert db.rename_sessions_username("alice") == 2
+            assert db.get_session("hash-a")["username"] == "alice"
+            assert db.get_session("hash-b")["username"] == "alice"
+            assert db.rename_sessions_username("alice") == 0
+        finally:
+            db.close()

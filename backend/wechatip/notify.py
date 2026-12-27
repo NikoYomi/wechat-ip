@@ -17,7 +17,7 @@ import logging
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from .config import Settings
@@ -32,6 +32,7 @@ DEFAULT_API_ORIGIN = "https://qyapi.weixin.qq.com"
 NOTIFY_KV_KEY = "notify_settings"
 SITE_HINT_KV_KEY = "site_origin_hint"
 LOGOUT_SUPPRESS_KV_KEY = "notify_logout_suppressed"
+NOTIFY_IP_MARKER_KV_KEY = "notify_last_ip_notified"
 
 # access_token 无效 / 过期：清掉缓存并重试一次
 _TOKEN_INVALID_ERRCODES = (40014, 42001)
@@ -44,6 +45,7 @@ _ALLOWED_PATCH_KEYS = {
     "base_url",
     "callback_token",
     "callback_aes_key",
+    "notify_on_ip_update",
 }
 _TOUSER_RE = re.compile(r"@all|[A-Za-z0-9_.@-]+(\|[A-Za-z0-9_.@-]+)*")
 
@@ -66,6 +68,7 @@ class NotifyConfig:
     base_url: str = ""
     callback_token: str = ""
     callback_aes_key: str = ""
+    notify_on_ip_update: bool = True
     max_qr_pushes: int = 5
     min_interval: int = 30
 
@@ -107,6 +110,7 @@ def _cfg_from_overrides(settings: Settings, overrides: dict[str, Any] | None) ->
         base_url=(settings.notify_base_url or "").strip().rstrip("/"),
         callback_token=(settings.notify_callback_token or "").strip(),
         callback_aes_key=(settings.notify_callback_aes_key or "").strip(),
+        notify_on_ip_update=bool(settings.notify_on_ip_update),
         max_qr_pushes=settings.notify_max_qr_pushes,
         min_interval=settings.notify_min_interval,
     )
@@ -132,6 +136,8 @@ def _cfg_from_overrides(settings: Settings, overrides: dict[str, Any] | None) ->
             cfg.callback_token = overrides["callback_token"].strip()
         if isinstance(overrides.get("callback_aes_key"), str) and overrides["callback_aes_key"].strip():
             cfg.callback_aes_key = overrides["callback_aes_key"].strip()
+        if isinstance(overrides.get("notify_on_ip_update"), bool):
+            cfg.notify_on_ip_update = overrides["notify_on_ip_update"]
     return cfg
 
 
@@ -153,6 +159,7 @@ def public_notify_settings(cfg: NotifyConfig, *, active: bool = False, pushes: i
         "has_callback_token": bool(cfg.callback_token),
         "has_callback_aes_key": bool(cfg.callback_aes_key),
         "callback_configured": cfg.callback_configured,
+        "notify_on_ip_update": cfg.notify_on_ip_update,
         "max_qr_pushes": cfg.max_qr_pushes,
         "min_interval": cfg.min_interval,
         "active": active,
@@ -397,6 +404,11 @@ class NotifyCoordinator:
         self._success_notified = False
         self._error_retries = 0
         self._exhausted = False
+        # 回调「登录」命令触发的定向推送：二维码/提示只发给发消息的用户；
+        # 普通登录失效通知为 None（发给配置的 touser）。
+        self._target_touser: str | None = None
+        self._command_target: str | None = None
+        self._reuse_existing_qr = False
 
     # ---------- 配置 ----------
     def config(self) -> NotifyConfig:
@@ -503,6 +515,10 @@ class NotifyCoordinator:
                             "EncodingAESKey 格式不正确：必须为 43 位 Base64 字符（A–Z、a–z、0–9、+、/）"
                         )
                     new["callback_aes_key"] = text
+        if "notify_on_ip_update" in patch:
+            if not isinstance(patch["notify_on_ip_update"], bool):
+                raise ValueError("更新 IP 通知开关必须是布尔值")
+            new["notify_on_ip_update"] = patch["notify_on_ip_update"]
 
         candidate = _cfg_from_overrides(self.settings, new)
         if callback_touched and (candidate.callback_token or candidate.callback_aes_key):
@@ -549,8 +565,39 @@ class NotifyCoordinator:
             return False
         if self._task is not None and not self._task.done():
             return False
+        self._target_touser = None
+        self._command_target = None
+        self._reuse_existing_qr = False
         self._task = asyncio.create_task(self._incident_loop())
         return True
+
+    def start_login_for(self, target_user: str) -> dict[str, Any]:
+        """回调「登录」命令专用：为指定用户启动一次登录流程并把二维码发给他。
+
+        - 不受「主动退出登录后的静默」与推送次数上限影响（用户显式要求）；
+        - 当前已有未过期的二维码（qr_pending）时复用它，不重复生成；
+        - 返回 {"ok": True, "reused": bool} 或 {"ok": False, "reason": ...}。
+        """
+        cfg = self.config()
+        if not cfg.configured:
+            return {"ok": False, "reason": "not_configured"}
+        if self._task is not None and not self._task.done():
+            return {"ok": False, "reason": "busy"}
+        pub = self.login.to_public() or {}
+        expires_at = pub.get("expires_at")
+        reuse = (
+            pub.get("state") == "qr_pending"
+            and bool(pub.get("qr_image"))
+            and (expires_at is None or float(expires_at) > self.now())
+        )
+        self.db.set_kv(LOGOUT_SUPPRESS_KV_KEY, False)
+        self._exhausted = False
+        self._error_retries = 0
+        self._target_touser = (target_user or "").strip() or None
+        self._command_target = self._target_touser
+        self._reuse_existing_qr = reuse
+        self._task = asyncio.create_task(self._incident_loop())
+        return {"ok": True, "reused": reuse}
 
     def handle_login_success(self) -> None:
         """登录成功（无论网页扫码还是通知流程）：恢复通知、清除静默与上限标记。"""
@@ -565,6 +612,9 @@ class NotifyCoordinator:
         self._pushes = 0
         self._last_push_at = None
         self._pushed_expires_at = None
+        self._target_touser = None
+        self._command_target = None
+        self._reuse_existing_qr = False
         task, self._task = self._task, None
         if task is not None and not task.done():
             task.cancel()
@@ -623,7 +673,7 @@ class NotifyCoordinator:
         link = self.login_link()
         if self.config().callback_configured:
             return (
-                "已扫码，如提示需要短信验证码，请直接回复本消息输入验证码（如 123456），"
+                "已扫码，如提示需要短信验证码，请直接回复本消息输入验证码（格式 #123456），"
                 f"也可打开 {link} 输入。"
             )
         return (
@@ -641,8 +691,15 @@ class NotifyCoordinator:
         )
 
     # ---------- 推送动作 ----------
+    def _target_cfg(self, cfg: NotifyConfig) -> NotifyConfig:
+        """回调「登录」命令触发时只发给发消息的用户；普通通知保持配置的 touser。"""
+        target = self._target_touser
+        if target and target != cfg.touser:
+            return replace(cfg, touser=target)
+        return cfg
+
     async def _push_plain(self, content: str, *, event_message: str) -> None:
-        cfg = self.config()
+        cfg = self._target_cfg(self.config())
         try:
             await self.notifier.send_text(cfg, content)
             self.db.add_event("info", "login", event_message, ts=self.now())
@@ -650,6 +707,69 @@ class NotifyCoordinator:
             self.db.add_event(
                 "warning", "login", f"{event_message}失败：{exc}", ts=self.now()
             )
+
+    def format_ip_update_text(self, info: dict[str, Any]) -> str:
+        """IP 变化并更新成功后推送的消息（emoji + 旧/新 IP + 应用名称/ID + 失败项）。"""
+        old_ip = str(info.get("old_ip") or "").strip() or "未记录"
+        new_ip = str(info.get("new_ip") or "").strip()
+        ts = info.get("notified_at")
+        lines = [
+            "🌐 公网 IP 已变化并更新完成",
+            f"📡 旧 IP：{old_ip} → 新 IP：{new_ip}",
+        ]
+        if isinstance(ts, (int, float)):
+            lines.append(f"🕒 时间：{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))}")
+        ok_labels: list[str] = []
+        fail_labels: list[str] = []
+        for item in info.get("results") or []:
+            app_id = str(item.get("app_id") or "")
+            app = self.db.get_app(app_id) if app_id else None
+            name = (app.name or "").strip() if app is not None else ""
+            label = f"{name}（{app_id}）" if name else app_id
+            if item.get("ok"):
+                ok_labels.append(label)
+            else:
+                reason = scrub_message(str(item.get("message") or "更新失败"), 80)
+                fail_labels.append(f"{label}：{reason}")
+        if ok_labels:
+            lines.append("✅ 已更新：" + "、".join(ok_labels))
+        if fail_labels:
+            lines.append("❌ 失败：" + "；".join(fail_labels))
+        return "\n".join(lines)
+
+    async def handle_ip_updated(self, info: dict[str, Any]) -> bool:
+        """Scheduler 钩子：IP 发生变化且更新流程结束后，按开关推送一次通知。
+
+        条件：通知已启用且配置完整、notify_on_ip_update 开启、本次 IP 确实变化、
+        至少一个应用更新成功、同一新 IP 尚未通知过。发送失败只记事件。
+        """
+        cfg = self.config()
+        if not (cfg.enabled and cfg.configured and cfg.notify_on_ip_update):
+            return False
+        new_ip = str(info.get("new_ip") or "").strip()
+        results = [r for r in (info.get("results") or []) if isinstance(r, dict)]
+        if not new_ip or not any(r.get("ok") for r in results):
+            return False
+        if self.db.get_kv(NOTIFY_IP_MARKER_KV_KEY) == new_ip:
+            return False
+        payload = {**info, "new_ip": new_ip, "notified_at": self.now()}
+        text = self.format_ip_update_text(payload)
+        # 先记标记：一次 IP 变更只尝试推送一次，避免并发/重试导致重复消息
+        self.db.set_kv(NOTIFY_IP_MARKER_KV_KEY, new_ip)
+        try:
+            await self.notifier.send_text(cfg, text)
+        except NotifyError as exc:
+            self.db.add_event(
+                "warning", "update", f"IP 变更通知发送失败：{exc}", ts=self.now()
+            )
+            return False
+        self.db.add_event(
+            "info",
+            "update",
+            f"已推送公网 IP 变更通知：{payload.get('old_ip') or '未记录'} → {new_ip}",
+            ts=self.now(),
+        )
+        return True
 
     async def _maybe_push_qr(self, pub: dict[str, Any], cfg: NotifyConfig) -> None:
         qr_image = pub.get("qr_image")
@@ -667,12 +787,13 @@ class NotifyCoordinator:
         self._pushed_expires_at = expires_at
         n, total = self._pushes, cfg.max_qr_pushes
 
+        send_cfg = self._target_cfg(cfg)
         errors: list[str] = []
         textcard_ok = True
         image_ok = True
         try:
             await self.notifier.send_textcard(
-                cfg,
+                send_cfg,
                 title="WeChatIP 登录已失效",
                 description=(
                     "企业微信会话已失效或尚未登录。请使用企业微信「扫一扫」扫描下方二维码"
@@ -691,8 +812,8 @@ class NotifyCoordinator:
             errors.append("二维码图片数据无效")
         else:
             try:
-                media_id = await self.notifier.upload_image(cfg, png)
-                await self.notifier.send_image(cfg, media_id)
+                media_id = await self.notifier.upload_image(send_cfg, png)
+                await self.notifier.send_image(send_cfg, media_id)
             except NotifyError as exc:
                 image_ok = False
                 errors.append(f"二维码图片：{exc}")
@@ -741,11 +862,21 @@ class NotifyCoordinator:
         self._success_notified = False
         self._error_retries = 0
         try:
-            await self._start_qr_and_push()
+            if self._reuse_existing_qr:
+                # 回调「登录」命令发现已有未过期的二维码：直接重发给目标用户，不重新生成
+                self._reuse_existing_qr = False
+                pub = self.login.to_public() or {}
+                if pub.get("state") == "qr_pending" and pub.get("qr_image"):
+                    await self._maybe_push_qr(pub, self.config())
+                else:
+                    await self._start_qr_and_push()
+            else:
+                await self._start_qr_and_push()
             while True:
                 await asyncio.sleep(self.poll_interval)
                 cfg = self.config()
-                if not cfg.enabled or not cfg.configured:
+                # 回调命令显式触发时即使用户关闭了自动通知也继续完成本轮（仅需应用配置完整）
+                if not cfg.configured or (not cfg.enabled and self._command_target is None):
                     return
                 pub = self.login.to_public()
                 state = pub.get("state")
@@ -824,3 +955,6 @@ class NotifyCoordinator:
             )
         finally:
             self._mode = "idle"
+            self._target_touser = None
+            self._command_target = None
+            self._reuse_existing_qr = False

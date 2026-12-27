@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
@@ -20,7 +22,10 @@ from .login import LoginFlowError
 from .notify import load_notify_config, public_notify_settings
 from .scheduler import BusyError
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api")
+APP_NAME_MAX_LEN = 64
 
 
 class AppCreateBody(BaseModel):
@@ -32,7 +37,8 @@ class AppBatchCreateBody(BaseModel):
 
 
 class AppPatchBody(BaseModel):
-    enabled: bool
+    enabled: bool | None = None
+    name: str | None = None
 
 
 class CaptchaBody(BaseModel):
@@ -48,6 +54,10 @@ class ChangePasswordBody(BaseModel):
     current_password: str
     new_password: str
     confirm_password: str | None = None
+
+
+class UsernameBody(BaseModel):
+    username: str
 
 
 def _client_ip(request: Request) -> str:
@@ -94,6 +104,7 @@ class NotifyPatchBody(BaseModel):
     base_url: str | None = None
     callback_token: str | None = None
     callback_aes_key: str | None = None
+    notify_on_ip_update: bool | None = None
 
 
 class SettingsPatchBody(BaseModel):
@@ -171,8 +182,47 @@ def list_apps(request: Request) -> list[dict]:
     return [a.to_dict() for a in request.app.state.db.list_apps()]
 
 
+async def _fetch_app_name(app, app_id: str) -> None:
+    """后台尽力获取应用名称：成功且用户尚未命名时写入；失败静默（用户可手动命名）。"""
+    db = app.state.db
+    automation = getattr(app.state, "automation", None)
+    fetcher = getattr(automation, "fetch_app_name", None)
+    if fetcher is None:
+        return
+    sem = getattr(app.state, "app_name_sem", None)
+    if sem is None:
+        sem = asyncio.Semaphore(1)
+        app.state.app_name_sem = sem
+    try:
+        async with sem:
+            name = await fetcher(app_id)
+        name = str(name or "").strip()
+        if not name:
+            return
+        record = db.set_app_name_if_empty(app_id, name[:APP_NAME_MAX_LEN])
+        if record is not None:
+            db.add_event("info", "system", f"已自动获取应用 {app_id} 的名称：{record.name}")
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 获取名称失败不影响添加/更新
+        logger.debug("自动获取应用 %s 名称失败: %s", app_id, exc)
+
+
+def _schedule_app_name_fetch(app, app_id: str) -> None:
+    automation = getattr(app.state, "automation", None)
+    if automation is None or not hasattr(automation, "fetch_app_name"):
+        return
+    tasks = getattr(app.state, "app_name_tasks", None)
+    if tasks is None:
+        tasks = set()
+        app.state.app_name_tasks = tasks
+    task = asyncio.create_task(_fetch_app_name(app, app_id))
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+
+
 @router.post("/apps", status_code=201)
-def add_app(request: Request, body: AppCreateBody) -> dict:
+async def add_app(request: Request, body: AppCreateBody) -> dict:
     try:
         app_id = normalize_app_input(body.input)
     except ValueError as exc:
@@ -183,6 +233,7 @@ def add_app(request: Request, body: AppCreateBody) -> dict:
     except DuplicateAppError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     db.add_event("info", "system", f"已添加应用 {app_id}")
+    _schedule_app_name_fetch(request.app, app_id)
     return record.to_dict()
 
 
@@ -200,7 +251,7 @@ def _format_batch_summary(added: int, skipped: int, invalid: int) -> str:
 
 
 @router.post("/apps/batch")
-def add_apps_batch(request: Request, body: AppBatchCreateBody) -> dict:
+async def add_apps_batch(request: Request, body: AppBatchCreateBody) -> dict:
     """批量添加应用：接受逗号/中文逗号/分号/顿号/空格/换行分隔的多个 ID 或应用管理页地址。
 
     重复（输入内或已存在）自动跳过并逐个报告；无效项逐个报告原因；不会因为一个坏的而全部失败。
@@ -229,6 +280,7 @@ def add_apps_batch(request: Request, body: AppBatchCreateBody) -> dict:
             skipped.append({"input": app_id, "app_id": app_id, "reason": "已在列表中"})
             continue
         added.append(record.to_dict())
+        _schedule_app_name_fetch(request.app, app_id)
     invalid = [
         {"input": token, "message": message} for token, message in parsed.invalid
     ]
@@ -255,10 +307,27 @@ def add_apps_batch(request: Request, body: AppBatchCreateBody) -> dict:
 @router.patch("/apps/{app_id}")
 def patch_app(request: Request, app_id: str, body: AppPatchBody) -> dict:
     db = request.app.state.db
-    record = db.set_app_enabled(app_id, body.enabled)
+    if body.enabled is None and body.name is None:
+        raise HTTPException(status_code=400, detail="请提供要修改的字段：enabled 或 name")
+    record = db.get_app(app_id)
     if record is None:
         raise HTTPException(status_code=404, detail=f"应用 {app_id} 不存在")
-    db.add_event("info", "system", f"应用 {app_id} 已{'启用' if body.enabled else '停用'}")
+    if body.name is not None:
+        name = " ".join(str(body.name).split()).strip()
+        if len(name) > APP_NAME_MAX_LEN:
+            raise HTTPException(
+                status_code=400, detail=f"应用名称过长（最多 {APP_NAME_MAX_LEN} 个字符）"
+            )
+        record = db.set_app_name(app_id, name)
+        db.add_event(
+            "info",
+            "system",
+            f"应用 {app_id} 名称已更新为「{name}」" if name else f"已清空应用 {app_id} 的名称",
+        )
+    if body.enabled is not None:
+        record = db.set_app_enabled(app_id, body.enabled)
+        db.add_event("info", "system", f"应用 {app_id} 已{'启用' if body.enabled else '停用'}")
+    assert record is not None
     return record.to_dict()
 
 
@@ -457,6 +526,28 @@ def auth_logout(request: Request, response: Response) -> dict:
     if removed:
         state.db.add_event("info", "login", "管理员已退出登录（网页会话）", ts=time.time())
     return {"ok": True}
+
+
+@router.post("/auth/username")
+def auth_change_username(request: Request, body: UsernameBody) -> dict:
+    state = request.app.state
+    _require_session(request)
+    try:
+        old, new = state.auth.rename_username(body.username)
+    except AuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if old != new:
+        state.db.add_event(
+            "success",
+            "login",
+            f"管理员 {old} 修改了登录用户名为 {new}",
+            ts=time.time(),
+        )
+    return {
+        "ok": True,
+        "username": new,
+        "message": "用户名已修改，下次登录请使用新用户名",
+    }
 
 
 @router.post("/auth/password")

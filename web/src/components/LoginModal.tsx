@@ -267,9 +267,12 @@ export function LoginModal({
       >
         <div className="flex items-start justify-between gap-4 border-b border-line px-6 py-5">
           <div className="flex items-start gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-brand text-white">
-              <IconShieldCheck className="h-5 w-5" />
-            </div>
+            <img
+              src="/logo.svg"
+              alt=""
+              aria-hidden="true"
+              className="h-10 w-10 shrink-0 rounded-2xl"
+            />
             <div className="space-y-0.5">
               <h2 id="login-modal-title" className="text-base font-semibold tracking-tight text-ink">
                 扫码登录企业微信后台

@@ -2,6 +2,16 @@
 
 export const PASSWORD_MIN_LENGTH = 8;
 export const PASSWORD_MAX_LENGTH = 128;
+export const USERNAME_PATTERN = /^[A-Za-z0-9_.@-]{1,64}$/;
+
+export function validateUsername(value: string): string | null {
+  const text = value.trim();
+  if (!text) return "用户名不能为空";
+  if (!USERNAME_PATTERN.test(text)) {
+    return "用户名只能包含字母、数字及 _ . @ -，长度 1–64 位";
+  }
+  return null;
+}
 
 export function validateLoginInput(username: string, password: string): string | null {
   if (!username.trim()) return "请输入用户名";

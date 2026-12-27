@@ -50,6 +50,7 @@ class MockWecomState:
         login_mode: str = "success",  # 扫码后直接成功(success) 或需要短信验证码(captcha)
         captcha_code: str = "123456",
         app_ips: dict[str, list[str]] | None = None,
+        app_names: dict[str, str] | None = None,
         save_behavior: str = "ok",  # ok | fail | stuck | silent_drop
         save_error: str = "保存失败：企业可信IP数量超出上限",
         max_ips: int = 3,
@@ -66,6 +67,8 @@ class MockWecomState:
             if app_ips is not None
             else {"1000002": ["198.51.100.1", "203.0.113.2"]}
         )
+        # 应用详情页展示的应用名称（未配置的应用页面不渲染名称元素，模拟「取不到名称」）
+        self.app_names: dict[str, str] = dict(app_names or {})
         self.save_behavior = save_behavior
         self.save_error = save_error
         self.max_ips = max_ips
@@ -235,7 +238,8 @@ class MockWecomServer:
                     app_id = (parse_qs(parsed.query).get("id") or [""])[0]
                     with state.lock:
                         exists = app_id in state.app_ips
-                    return self._json(200, {"ok": exists})
+                        name = state.app_names.get(app_id, "") if exists else ""
+                    return self._json(200, {"ok": exists, "name": name})
 
                 if path == "/wework_admin/api/app/trusted_ips":
                     if not self._valid_sid():
@@ -447,7 +451,15 @@ FRAME_PAGE_HTML = """<!doctype html>
           root.innerHTML = '<div class="empty_tip">应用不存在</div>';
           return;
         }
+        var nameHtml = '';
+        if (d.name) {
+          var nameEl = document.createElement('h2');
+          nameEl.className = 'app_name';
+          nameEl.textContent = d.name;
+          nameHtml = nameEl.outerHTML;
+        }
         root.innerHTML =
+          nameHtml +
           '<div class="js_show_ipConfig_dialog">' +
             '<div class="_mod_card">' +
               '<span class="mod_card_title">企业可信IP</span>' +

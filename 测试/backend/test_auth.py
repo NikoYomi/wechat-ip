@@ -606,31 +606,79 @@ class TestAuthLogoutAndPassword:
         assert new_password.encode() not in raw
         assert DEFAULT_PASSWORD.encode() not in raw
 
-    async def test_username_from_env_only_and_not_modifiable(self, tmp_path):
+    async def test_username_initial_from_env_and_editable(self, tmp_path):
         async with auth_env(tmp_path, settings_overrides={"username": "boss"}) as env:
             assert (await do_login(env.client, username="admin")).status_code == 401
             res = await do_login(env.client, username="boss")
             assert res.status_code == 200 and res.json()["username"] == "boss"
             me = await env.client.get("/api/auth/me")
             assert me.json()["username"] == "boss"
-            # 没有任何接口能修改用户名：PATCH /api/settings 只有业务配置
-            patch = await env.client.patch("/api/settings", json={"auto_update": False})
-            assert patch.status_code == 200
-            assert "boss" not in json.dumps(patch.json())
-            assert (await env.client.get("/api/auth/me")).json()["username"] == "boss"
-            assert env.app.state.auth.username == "boss"
-            # 改密码也不改变用户名
+
+            # 页面可修改用户名：当前会话保持有效并显示新用户名
+            changed = await env.client.post(
+                "/api/auth/username", json={"username": "  alice  "}
+            )
+            assert changed.status_code == 200, changed.text
+            assert changed.json()["ok"] is True
+            assert changed.json()["username"] == "alice"
+            me = await env.client.get("/api/auth/me")
+            assert me.json()["authenticated"] is True
+            assert me.json()["username"] == "alice"
+            assert env.app.state.auth.username == "alice"
+            events = json.dumps(env.db.list_events(limit=50), ensure_ascii=False)
+            assert "修改了登录用户名为 alice" in events
+
+            # 旧用户名立即失效，新用户名 + 原密码可登录
+            assert (await do_login(env.client, username="boss")).status_code == 401
+            relogin = await do_login(env.client, username="alice")
+            assert relogin.status_code == 200 and relogin.json()["username"] == "alice"
+
+            # 校验失败返回 400 中文，且不改变当前用户名
+            for bad in ("", "   ", "bad name", "a" * 65, "中文名", "abc/def"):
+                bad_res = await env.client.post("/api/auth/username", json={"username": bad})
+                assert bad_res.status_code == 400, bad
+                assert bad_res.json()["detail"]
+            assert (await env.client.get("/api/auth/me")).json()["username"] == "alice"
+            # 修改为相同用户名：幂等成功
+            same = await env.client.post("/api/auth/username", json={"username": "alice"})
+            assert same.status_code == 200 and same.json()["username"] == "alice"
+
+            # 改密码不改变用户名
             ok = await env.client.post(
                 "/api/auth/password",
                 json={
                     "current_password": DEFAULT_PASSWORD,
-                    "new_password": "BossPass#2026",
-                    "confirm_password": "BossPass#2026",
+                    "new_password": "AlicePass#2026",
+                    "confirm_password": "AlicePass#2026",
                 },
             )
             assert ok.status_code == 200
-            assert (await env.client.get("/api/auth/me")).json()["username"] == "boss"
-            assert (await do_login(env.client, username="boss", password="BossPass#2026")).status_code == 200
+            assert (await env.client.get("/api/auth/me")).json()["username"] == "alice"
+            assert (await do_login(env.client, username="alice", password="AlicePass#2026")).status_code == 200
+
+    async def test_username_requires_login(self, tmp_path):
+        async with auth_env(tmp_path) as env:
+            res = await env.client.post("/api/auth/username", json={"username": "hacker"})
+            assert res.status_code == 401
+            assert env.app.state.auth.username == "admin"
+
+    async def test_initial_username_env_and_persistence_across_restart(self, tmp_path):
+        data_dir = tmp_path / "username-data"
+        async with auth_env(
+            tmp_path, data_dir=data_dir, settings_overrides={"username": "boss"}
+        ) as env:
+            assert (await do_login(env.client, username="boss")).status_code == 200
+            renamed = await env.client.post("/api/auth/username", json={"username": "alice"})
+            assert renamed.status_code == 200
+
+        # 重启后以数据库里保存的用户名为准；环境变量只作为首次初始值
+        async with auth_env(
+            tmp_path, data_dir=data_dir, settings_overrides={"username": "someoneelse"}
+        ) as env2:
+            assert (await do_login(env2.client, username="someoneelse")).status_code == 401
+            assert (await do_login(env2.client, username="boss")).status_code == 401
+            ok = await do_login(env2.client, username="alice")
+            assert ok.status_code == 200 and ok.json()["username"] == "alice"
 
     async def test_initial_password_env_and_persistence_across_restart(self, tmp_path):
         data_dir = tmp_path / "persist-data"

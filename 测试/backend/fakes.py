@@ -61,6 +61,14 @@ class FakeAutomation:
         self.update_calls: list[tuple[str, list[str]]] = []
         self.mark_expired_calls = 0
         self.clear_session_calls = 0
+        # 应用名称自动获取替身：app_id -> 名称；未配置的返回 None（模拟取不到）
+        self.app_names: dict[str, str] = {}
+        self.fetch_app_name_calls: list[str] = []
+
+    async def fetch_app_name(self, app_id: str, *, timeout_ms: int | None = None) -> str | None:
+        self.fetch_app_name_calls.append(app_id)
+        name = self.app_names.get(app_id)
+        return str(name) if name else None
 
     async def keepalive(self) -> bool:
         self.keepalive_calls += 1

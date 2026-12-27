@@ -4,6 +4,7 @@ import {
   PASSWORD_MIN_LENGTH,
   validateLoginInput,
   validatePasswordChange,
+  validateUsername,
 } from "../../web/src/authValidation";
 
 describe("validateLoginInput", () => {
@@ -45,5 +46,25 @@ describe("validatePasswordChange", () => {
 
   it("accepts a valid change", () => {
     expect(validatePasswordChange("admin123456", "StrongPass#2026", "StrongPass#2026")).toBeNull();
+  });
+});
+
+
+describe("validateUsername", () => {
+  it("requires a non-empty username", () => {
+    expect(validateUsername("")).toBe("用户名不能为空");
+    expect(validateUsername("   ")).toBe("用户名不能为空");
+  });
+
+  it("accepts letters, digits and _ . @ - up to 64 chars", () => {
+    expect(validateUsername("admin")).toBeNull();
+    expect(validateUsername("  alice_01@corp-x  ")).toBeNull();
+    expect(validateUsername("a".repeat(64))).toBeNull();
+  });
+
+  it("rejects invalid characters and overlong names", () => {
+    for (const bad of ["bad name", "中文名", "a".repeat(65), "abc/def", "user!"]) {
+      expect(validateUsername(bad)).toContain("用户名只能包含字母、数字");
+    }
   });
 });

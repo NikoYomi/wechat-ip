@@ -320,6 +320,49 @@ class TestUpdateApp:
             assert new_sid in env.state.sessions
 
 
+class TestFetchAppName:
+    async def test_fetch_app_name_reads_name_from_app_page(self, tmp_path):
+        state = mock_wecom.MockWecomState(app_names={"1000002": "影视插件"})
+        async with make_env(tmp_path, state=state) as env:
+            await do_login(env)
+            name = await env.automation.fetch_app_name("1000002")
+            assert name == "影视插件"
+
+    async def test_fetch_app_name_collapses_spaces_and_trims(self, tmp_path):
+        state = mock_wecom.MockWecomState(app_names={"1000002": "  影视  插件  "})
+        async with make_env(tmp_path, state=state) as env:
+            await do_login(env)
+            name = await env.automation.fetch_app_name("1000002")
+            assert name == "影视 插件"
+
+    async def test_fetch_app_name_missing_in_page_returns_none(self, tmp_path):
+        state = mock_wecom.MockWecomState(app_names={})
+        async with make_env(tmp_path, state=state) as env:
+            await do_login(env)
+            assert await env.automation.fetch_app_name("1000002") is None
+
+    async def test_fetch_app_name_unknown_app_returns_none(self, tmp_path):
+        async with make_env(tmp_path) as env:
+            await do_login(env)
+            assert await env.automation.fetch_app_name("9999999") is None
+
+    async def test_fetch_app_name_without_session_returns_none(self, tmp_path):
+        state = mock_wecom.MockWecomState(app_names={"1000002": "影视插件"})
+        async with make_env(tmp_path, state=state) as env:
+            assert env.session.load() is None
+            assert await env.automation.fetch_app_name("1000002") is None
+
+    async def test_fetch_app_name_session_expired_marks_expired(self, tmp_path):
+        state = mock_wecom.MockWecomState(app_names={"1000002": "影视插件"})
+        async with make_env(tmp_path, state=state) as env:
+            await do_login(env)
+            state.expire_all_sessions()
+            assert await env.automation.fetch_app_name("1000002") is None
+            assert env.db.get_kv("session_status") == "expired"
+            events = [e["message"] for e in env.db.list_events(limit=20)]
+            assert any("登录已失效" in m for m in events)
+
+
 class TestSlowRenderAndDiagnostics:
     async def test_url_diag_strips_query_and_keeps_hash(self):
         assert (
