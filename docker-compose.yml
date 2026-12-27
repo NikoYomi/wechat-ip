@@ -16,6 +16,8 @@ services:
       - ./data:/app/data
     environment:
       TZ: Asia/Shanghai
+      # 网页登录用户名：默认 admin，可用同目录 .env 里的 WECHATIP_USERNAME 覆盖（页面不可改）
+      WECHATIP_USERNAME: ${WECHATIP_USERNAME:-admin}
       # 以下均为可选覆盖项（不写则用括号内默认值）
       # WECHATIP_IP_CHECK_INTERVAL: "180"          # 公网 IP 检测间隔（秒）
       # WECHATIP_KEEPALIVE_INTERVAL: "300"       # Cookie 保活间隔（秒）
