@@ -11,7 +11,7 @@
 
 > 替代 MoviePilot 插件 DynamicWeChat：不再需要反复人工扫码，登录失效会在页面上显著提示（并可通过企业微信应用消息推送二维码）；所有静态资源本地化，单容器部署；支持版本检查与 GitHub Actions 自动构建 GHCR 镜像。
 
-当前版本：**v0.1.5**（版本号单一来源为 `pyproject.toml`，见「版本检查与更新」）。
+当前版本：**v0.1.6**（版本号单一来源为 `pyproject.toml`，见「版本检查与更新」）。
 
 <p align="center">
   <img src="web/public/logo.svg" alt="WeChatIP Logo" width="92" height="92" />
@@ -23,6 +23,14 @@
 </p>
 
 更多截图见 [界面截图](#界面截图)。
+
+---
+
+## v0.1.6 更新说明
+
+- **应用名称自动获取增强**：已有但名称为空的应用会在服务启动 / 扫码登录成功后自动串行回填（限速、调度器忙时先等待）；名称读取改为多策略——管理后台应用清单接口（`getCorpApplication`）→ 应用管理列表页（`#/apps`）XHR 捕获 → 应用详情页（新版 `#/apps/modApiApp/<id>` 优先、旧版兜底；候选选择器 / 「应用名称」标签 / 页面标题）。取不到名称时卡片显示简短中文原因（未登录 / 登录失效 / 超时 / 页面已改版 / 应用不存在或无权限），新增「获取名称 / 重新获取 / 获取全部名称」按钮；手动命名始终优先且不会被自动覆盖，页面超时不误判登录失效，同类失败事件合并去重不刷屏。
+- **docker-compose.yml 精简**：与线上部署保持一致，只保留 GHCR 镜像、端口/数据卷、`TZ`、初始用户名（`WECHATIP_USERNAME`，默认 `admin`）、可选回调凭据环境变量、`shm_size` 与 healthcheck；其余可选变量见[配置项（环境变量）](#配置项环境变量)。
+- **README 不再使用 `.env`**：需要调整镜像、用户名、密码或其它可选变量时，直接编辑 `docker-compose.yml` 的 `image:` / `environment:`（按「变量名: 值」一行一项）。
 
 ---
 
@@ -51,7 +59,7 @@
 - **版本检查 / 检查更新**：总览等页面在有新版本时显示「发现新版本 vX」提示（当前版本 → 最新版本、发布时间、Release 说明、前往 GitHub 查看），支持「忽略此版本」（localStorage）与「本次不再提醒」（sessionStorage）；「设置 → 关于与版本」可显示当前版本并手动检查更新。检查失败不打扰正常使用。**仓库为 Private 时**：可用 `WECHATIP_GITHUB_TOKEN` 读取 GitHub Release；未配置 token 且匿名 GitHub API 返回 404 时，自动回退到公开的 GHCR 镜像标签列表（`ghcr.io/v2/<repo>/tags/list`）判定最新版本（无 Release 说明/发布时间）。详见[版本检查与更新](#版本检查与更新)。
 - **事件日志**：记录登录、IP 检测、可信 IP 更新、企业微信通知、系统设置等事件（保留最近 500 条），前端可按级别筛选。
 - **登录鉴权（v0.1.3 起，v0.1.5 起用户名可在页面修改）**：未登录访问任何页面都会显示中文登录页（暗/亮主题、移动端可用，回车提交、错误有明确提示、登录后回到原来想访问的页面）；登录后侧边栏/设置页可「退出登录」，会话过期或被踢时任意 API 401 会自动回到登录页。环境变量 `WECHATIP_USERNAME` 只作为**初始用户名**（默认 `admin`，首次初始化写入数据库）；之后以数据库保存的用户名为准，可在「设置 → 账号与安全」点「编辑」修改（当前会话保持、旧用户名立即失效、重启/升级保持）。默认密码 `admin123456` 开箱即用，可在「设置 → 账号与安全」修改（需当前密码，新密码 ≥ 8 位；**改密码后当前会话保持、其它已登录会话全部失效**）；密码只存 PBKDF2-HMAC-SHA256 加盐哈希；登录失败按 IP/账号限流防爆破。详见[登录与访问控制](#登录与访问控制)。
-- **应用名称自动获取 + 可编辑（v0.1.5，名称获取已增强）**：添加应用时自动读取应用名称；**已有但名称为空的应用会在服务启动后、扫码登录成功后自动串行回填**（串行、限速，逐个详情页之间默认间隔 1 秒，调度器执行 IP 更新/保活时先等待，避免弱性能 NAS 卡顿），也可在应用卡片上点「获取名称 / 重新获取」或列表顶部「获取全部名称」手动重试。名称读取采用多策略：① 管理后台「应用管理」页自身使用的应用清单接口（`getCorpApplication`，一次拿到全部应用名称，不渲染页面）；② 打开应用管理列表页（`#/apps`）捕获页面自身发出的应用清单 XHR；③ 逐个打开应用详情页（新版路由 `#/apps/modApiApp/<id>` 优先、旧版 `#apps/modApiApp/<id>` 兜底），按候选 CSS 选择器、「应用名称」标签附近的输入框/文本、页面标题依次尝试。取不到名称时卡片显示「未命名应用」并给出**简短中文原因**（尚未登录 / 登录已失效 / 页面超时 / 页面已改版未找到名称 / 应用不存在或无权限），失败不阻塞添加，也不刷屏（同一原因只记一条事件，原因变化才再记）；页面超时只记超时原因，不误判登录失效。**手动命名（「编辑名称」，最多 64 字）永远优先，自动获取不会覆盖手动名称**；清空手动名称后可重新自动获取。应用管理页与总览的应用卡片均为**两列网格**（移动端单列），卡片优先显示应用名称、下方显示应用编号（ID），再显示状态、可信 IP 信息与最近尝试/成功时间；应用输入框明确支持「完整应用管理页地址」或「应用 ID」两种写法（仍支持批量分隔符）。
+- **应用名称自动获取 + 可编辑（v0.1.5 引入，v0.1.6 增强）**：添加应用时自动读取应用名称；**已有但名称为空的应用会在服务启动后、扫码登录成功后自动串行回填**（串行、限速，逐个详情页之间默认间隔 1 秒，调度器执行 IP 更新/保活时先等待，避免弱性能 NAS 卡顿），也可在应用卡片上点「获取名称 / 重新获取」或列表顶部「获取全部名称」手动重试。名称读取采用多策略：① 管理后台「应用管理」页自身使用的应用清单接口（`getCorpApplication`，一次拿到全部应用名称，不渲染页面）；② 打开应用管理列表页（`#/apps`）捕获页面自身发出的应用清单 XHR；③ 逐个打开应用详情页（新版路由 `#/apps/modApiApp/<id>` 优先、旧版 `#apps/modApiApp/<id>` 兜底），按候选 CSS 选择器、「应用名称」标签附近的输入框/文本、页面标题依次尝试。取不到名称时卡片显示「未命名应用」并给出**简短中文原因**（尚未登录 / 登录已失效 / 页面超时 / 页面已改版未找到名称 / 应用不存在或无权限），失败不阻塞添加，也不刷屏（同一原因只记一条事件，原因变化才再记）；页面超时只记超时原因，不误判登录失效。**手动命名（「编辑名称」，最多 64 字）永远优先，自动获取不会覆盖手动名称**；清空手动名称后可重新自动获取。应用管理页与总览的应用卡片均为**两列网格**（移动端单列），卡片优先显示应用名称、下方显示应用编号（ID），再显示状态、可信 IP 信息与最近尝试/成功时间；应用输入框明确支持「完整应用管理页地址」或「应用 ID」两种写法（仍支持批量分隔符）。
 - **品牌 Logo 与 favicon（v0.1.5）**：自绘自包含矢量 Logo（`web/public/logo.svg`：深蓝圆角底 + 绿色盾牌 + 由网络节点组成的对勾，呼应「企业可信 IP 守护」），浏览器 favicon 使用该 SVG 并提供 32×32 PNG 与 180×180 `apple-touch-icon`；登录页、侧边栏、登录弹窗与启动页统一使用同一 Logo。预览图：`测试/screenshots/logo-preview.png`。
 - **精致前端**：深色（默认）/亮色双主题、响应式（手机 / 平板 / 桌面）、键盘可达、可见焦点环、`prefers-reduced-motion` 降级、无任何外部 CDN（图标内联 SVG，拉丁字体本地打包，中文走系统字体栈）。设置页 v0.1.5 改为**顶部横向标签页**（账号与安全 / IP 检测与更新 / 企业微信通知 / 关于与版本，首个默认「账号与安全」，移动端可横向滚动）：账号页默认只展示当前用户名 + 编辑 + 修改密码（点开才展开表单）+ 退出当前登录；IP 页合并为一张卡片并三列一行（删除「可信 IP 上限」UI，仅保留环境变量 `WECHATIP_TRUSTED_IP_LIMIT`，默认仍为 3）；通知页已配置且启用时默认折叠为「启用/关闭微信通知」「开启更新IP通知」两个开关 + 修改配置按钮（并显示状态/回调小标），未配置时直接展开；站点地址输入框已从页面移除（仍支持 `WECHATIP_NOTIFY_BASE_URL`），回调地址按当前访问地址推导；「部署提示」卡片与多余解释文案已删除。
 - **轻量部署**：单个 Docker 容器，后端 FastAPI + SQLite（标准库 sqlite3）+ 单个复用的无头 Chromium（仅 `chromium-headless-shell`），前端构建为 400KB 左右的静态资源由后端托管；GitHub Actions 自动构建并推送 GHCR 镜像（`ghcr.io/nikoyomi/wechat-ip`），NAS 上 `docker compose pull && docker compose up -d` 即可升级。
@@ -336,7 +344,7 @@ server {
 docker compose pull && docker compose up -d
 
 # 固定到某个版本：把 docker-compose.yml 里的 image 行直接改成对应版本，再启动
-#   image: ghcr.io/nikoyomi/wechat-ip:0.1.5
+#   image: ghcr.io/nikoyomi/wechat-ip:0.1.6
 docker compose up -d
 
 # 回滚到旧版本：把 image 行改成旧版本号，再启动
@@ -596,7 +604,7 @@ FastAPI（uvicorn，端口 8723）
 - **当前版本号**：单一来源是 `pyproject.toml` 的 `version`（读取安装后的包元数据），可用环境变量 `WECHATIP_VERSION` 覆盖（Docker 构建时由 CI 通过 `--build-arg APP_VERSION=...` 注入）。前端侧边栏底部、「设置 → 关于与版本」都会显示当前版本。
 - **后端接口**：`GET /api/version`（支持 `?force=1` 强制刷新）默认请求 `https://api.github.com/repos/NikoYomi/wechat-ip/releases/latest`（`Accept: application/vnd.github+json`，`User-Agent: wechatip/<当前版本>`），返回：
   ```json
-  {"current":"0.1.5","latest":"0.2.0","has_update":true,"release_url":"https://github.com/NikoYomi/wechat-ip/releases/tag/v0.2.0","published_at":"...","release_notes":"...","checked_at":1798295507,"error":""}
+  {"current":"0.1.6","latest":"0.2.0","has_update":true,"release_url":"https://github.com/NikoYomi/wechat-ip/releases/tag/v0.2.0","published_at":"...","release_notes":"...","checked_at":1798295507,"error":""}
   ```
   - 成功缓存 **5 分钟**，失败缓存 **1 分钟**；`force=1` 绕过缓存；
   - 语义化版本比较（忽略 `v` 前缀与 `-rc1`/`+build` 后缀，按 `x.y.z` 数字段逐位比较）；
@@ -654,7 +662,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 docker compose logs -f wechatip
 ```
 
-- 镜像：`image: ${WECHATIP_IMAGE:-ghcr.io/nikoyomi/wechat-ip:latest}` 是通用写法（默认直接使用 `ghcr.io/nikoyomi/wechat-ip:latest`）；国内访问 ghcr.io 慢时可把这一行直接改成镜像源地址，例如 `image: ghcr.nju.edu.cn/nikoyomi/wechat-ip:latest`；要固定版本同样直接改这一行（如 `image: ghcr.io/nikoyomi/wechat-ip:0.1.5`）。
+- 镜像：`image: ${WECHATIP_IMAGE:-ghcr.io/nikoyomi/wechat-ip:latest}` 是通用写法（默认直接使用 `ghcr.io/nikoyomi/wechat-ip:latest`）；国内访问 ghcr.io 慢时可把这一行直接改成镜像源地址，例如 `image: ghcr.nju.edu.cn/nikoyomi/wechat-ip:latest`；要固定版本同样直接改这一行（如 `image: ghcr.io/nikoyomi/wechat-ip:0.1.6`）。
 - 本地构建的 `build: .` 放在可选叠加文件 `docker-compose.build.yml`，与基础文件一起使用时仍写入/使用同一个 `image` 标签。
 
 启动后访问：**`http://<NAS_IP>:8723`**
@@ -824,7 +832,7 @@ cd web && npx tsc --noEmit
 10. **登录鉴权与用户名**：首次打开应显示登录页，用默认 `admin` / `admin123456`（或 `WECHATIP_USERNAME` 初始用户名）登录；到「设置 → 账号与安全」改密码（另一个浏览器/设备用旧会话应立即 401）；点用户名「编辑」改成新用户名后当前会话保持、侧边栏显示新用户名、旧用户名无法登录、重启容器后仍用新用户名（即使环境变量 `WECHATIP_USERNAME` 未改）；重启后新密码仍有效、旧密码失效；登出后需重新登录；如果前面有反向代理请确认 `X-Forwarded-Proto`/`Host` 传递正确（影响 Secure Cookie 与限流 IP）。
 11. **版本检查**：公开仓库/配置 `WECHATIP_GITHUB_TOKEN` 时走 GitHub `releases/latest`；私有仓库匿名 404 时回退 GHCR 标签列表（`ghcr.io/v2/nikoyomi/wechat-ip/tags/list`）。推新版本 tag 并在 NAS 拉新镜像后，旧容器点「设置 → 关于与版本 → 检查更新」应看到「发现新版本」（无 Release 说明）；本地测试用 `mock_github_server.py` + `mock_ghcr_server.py` 覆盖了成功/404/401/限流/超时/缓存/token 缓存与 401 刷新/截断等分支，真实 GHCR/GitHub 端点仍需首次发版后确认。
 12. **企业微信回调与命令交互（0.1.4/0.1.5）**：在设置页（已折叠时先点「修改配置」）填好与后台一致的 Token / EncodingAESKey 并保存（状态「回调已配置」）后，到企业微信管理后台「接收消息 → 设置 API 接收」填 `http://<公网IP>/api/wecom/callback`（80 端口）或 `https://<域名>/api/wecom/callback`（443 端口）点保存，应验证通过（事件日志有「企业微信回调 URL 验证成功」）；用手机给应用发一条「你好」应收到带 emoji 的指令引导；发送「查看IP」应收到当前 IP/同步状态/应用列表；发送「登录」应收到「登录状态正常…」或二维码卡片+图片；触发一次真实登录失效并扫码，等「需要短信验证码」提醒后回复 `#123456?`（注意 # 前缀，裸数字应收到「请在前面加 #」提示），应先后收到「已收到验证码，正在完成登录啦」与「重新登录成功」；再故意回 `#000000` 应收到「验证码不正确或已过期…」；同时确认事件日志/容器日志里没有 Token、EncodingAESKey 或验证码明文。本地开发仅用官方示例向量（GET echostr / POST 加密消息）与本地 mock 验证过协议、命令、去重、接收人/AgentID 过滤与定向推送流程，真实企业微信后台的「接收消息」配置界面与安全模式回调尚未实测。
-13. **应用名称自动获取（0.1.5 增强）**：结合 2026-12 前后公开的企业微信自动化项目（如 `TristeD9/wxip`、`alvin-7/MoviePilot-WeComIPGuard`、`RamenRa/MoviePilot-Plugins` 的 DynamicWeChat）与本地 mock 做了多策略实现：管理后台新版路由为 `#/apps` / `#/apps/modApiApp/<应用编号>`（旧 `#apps/...` 在部分版本会被重定向回首页，详情页策略先试新版再试旧版）；应用管理页自身会请求 `getCorpApplication`（`POST`/`GET`，返回 JSON 含 `app_id` / `app_open_id` / `name` 等字段）。读取顺序为：① 直连该应用清单接口 → ② 打开列表页捕获页面自身发出的 XHR → ③ 逐个打开应用详情页（`APP_NAME_SELECTORS` → 「应用名称」标签附近的输入框/文本 → 页面标题）。**真实企业微信环境尚未实测**：首次部署后请在「应用管理」确认 4 个已有应用是否自动出现名称；若失败，卡片会显示具体中文原因（未登录 / 登录失效 / 超时 / 页面已改版未找到名称 / 应用不存在或无权限），点「重新获取」重试并对照事件日志；如确认到真实页面新的名称选择器或接口字段，补充到 `backend/wechatip/wecom.py` 的 `APP_NAME_SELECTORS` / `extract_app_name_map`。读取失败不会阻塞添加，手动「编辑名称」始终可用且不会被自动覆盖。
+13. **应用名称自动获取（0.1.6 增强）**：结合 2026-12 前后公开的企业微信自动化项目（如 `TristeD9/wxip`、`alvin-7/MoviePilot-WeComIPGuard`、`RamenRa/MoviePilot-Plugins` 的 DynamicWeChat）与本地 mock 做了多策略实现：管理后台新版路由为 `#/apps` / `#/apps/modApiApp/<应用编号>`（旧 `#apps/...` 在部分版本会被重定向回首页，详情页策略先试新版再试旧版）；应用管理页自身会请求 `getCorpApplication`（`POST`/`GET`，返回 JSON 含 `app_id` / `app_open_id` / `name` 等字段）。读取顺序为：① 直连该应用清单接口 → ② 打开列表页捕获页面自身发出的 XHR → ③ 逐个打开应用详情页（`APP_NAME_SELECTORS` → 「应用名称」标签附近的输入框/文本 → 页面标题）。**真实企业微信环境尚未实测**：首次部署后请在「应用管理」确认 4 个已有应用是否自动出现名称；若失败，卡片会显示具体中文原因（未登录 / 登录失效 / 超时 / 页面已改版未找到名称 / 应用不存在或无权限），点「重新获取」重试并对照事件日志；如确认到真实页面新的名称选择器或接口字段，补充到 `backend/wechatip/wecom.py` 的 `APP_NAME_SELECTORS` / `extract_app_name_map`。读取失败不会阻塞添加，手动「编辑名称」始终可用且不会被自动覆盖。
 14. **Logo / favicon 显示**：升级后在浏览器标签页应看到新的绿色盾牌 Logo（SVG favicon；不支持 SVG favicon 的旧浏览器回退 32×32 PNG），登录页/侧边栏/登录弹窗/移动端均显示同一 Logo；`GET /logo.svg`、`/favicon-32.png`、`/apple-touch-icon.png` 应为 200。
 
 如果真实页面与选择器不符，日志事件里会出现「未找到「企业可信IP」的配置入口」或「登录页面未找到二维码」等明确提示，选择器集中在 `backend/wechatip/wecom.py` 与 `login.py` 顶部常量，便于更新。
