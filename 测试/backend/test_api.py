@@ -22,8 +22,17 @@ pytestmark = pytest.mark.asyncio
 
 
 @asynccontextmanager
-async def make_api(tmp_path, *, detection=None, session_cookie: str | None = None, **setting_overrides):
+async def make_api(
+    tmp_path,
+    *,
+    detection=None,
+    session_cookie: str | None = None,
+    seed=None,
+    setup_automation=None,
+    **setting_overrides,
+):
     setting_overrides.setdefault("pbkdf2_iterations", 1000)
+    setting_overrides.setdefault("app_name_delay", 0.0)
     settings = Settings(
         data_dir=tmp_path / "data", scheduler_enabled=False, **setting_overrides
     )
@@ -38,8 +47,12 @@ async def make_api(tmp_path, *, detection=None, session_cookie: str | None = Non
                 "origins": [],
             }
         )
+    if seed is not None:
+        seed(db, session)
     detector = FakeDetector(detection)
     automation = FakeAutomation(session, db)
+    if setup_automation is not None:
+        setup_automation(automation)
     login = FakeLogin()
     app = create_app(
         settings,
@@ -190,9 +203,7 @@ class TestAppsApi:
 
     async def test_app_name_auto_fetch_and_manual_edit(self, tmp_path):
         async def wait_name_tasks(env):
-            tasks = list(getattr(env.app.state, "app_name_tasks", set()) or set())
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
+            await env.app.state.app_names.wait_idle()
 
         async with make_api(tmp_path) as env:
             env.automation.app_names["1000002"] = "影视插件"
@@ -234,9 +245,7 @@ class TestAppsApi:
             # 未配置 app_names → 自动获取返回 None，添加照常成功
             res = await env.client.post("/api/apps", json={"input": "1000002"})
             assert res.status_code == 201 and res.json()["name"] == ""
-            tasks = list(getattr(env.app.state, "app_name_tasks", set()) or set())
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
+            await env.app.state.app_names.wait_idle()
             listed = (await env.client.get("/api/apps")).json()
             assert listed[0]["name"] == ""
             assert not any("已自动获取应用" in e["message"] for e in env.db.list_events(limit=50))
@@ -247,9 +256,7 @@ class TestAppsApi:
             res = await env.client.post("/api/apps/batch", json={"input": "1000002, 2000003"})
             assert res.status_code == 200
             assert [a["app_id"] for a in res.json()["added"]] == ["1000002", "2000003"]
-            tasks = list(getattr(env.app.state, "app_name_tasks", set()) or set())
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
+            await env.app.state.app_names.wait_idle()
             listed = {a["app_id"]: a for a in (await env.client.get("/api/apps")).json()}
             assert listed["1000002"]["name"] == "影视插件"
             assert listed["2000003"]["name"] == ""
@@ -270,6 +277,180 @@ class TestAppsApi:
             assert both.status_code == 200
             body = both.json()
             assert body["enabled"] is False and body["name"] == "影视插件"
+
+    async def test_existing_unnamed_apps_backfilled_on_startup(self, tmp_path):
+        """0.1.5 之前添加的应用（名称为空）在启动后自动串行回填；手动命名的不动。"""
+
+        def seed(db, _session):
+            db.add_app("1000002")
+            db.add_app("2000003")
+            db.add_app("3000004")
+            db.set_app_name("3000004", "手动命名")
+
+        def setup(automation):
+            automation.app_names["1000002"] = "影视插件"
+            automation.app_names["2000003"] = "消息助手"
+
+        async with make_api(
+            tmp_path, session_cookie="sid-1", seed=seed, setup_automation=setup
+        ) as env:
+            await env.app.state.app_names.wait_idle()
+            listed = {a["app_id"]: a for a in (await env.client.get("/api/apps")).json()}
+            assert listed["1000002"]["name"] == "影视插件"
+            assert listed["1000002"]["name_status"] == "ok"
+            assert listed["1000002"]["name_message"] == ""
+            assert listed["2000003"]["name"] == "消息助手"
+            assert listed["3000004"]["name"] == "手动命名"
+            assert listed["3000004"]["name_status"] == "manual"
+            # 手动命名的应用不会进入自动获取；两个空名称应用在同一批里串行获取
+            assert env.automation.fetch_app_names_calls == [["1000002", "2000003"]]
+            assert "3000004" not in env.automation.fetch_app_name_calls
+            events = [e["message"] for e in env.db.list_events(limit=50)]
+            assert "已自动获取应用 1000002 的名称：影视插件" in events
+            assert "已自动获取应用 2000003 的名称：消息助手" in events
+
+    async def test_startup_backfill_records_failure_reason_without_spam(self, tmp_path):
+        """启动回填失败时把中文原因写到应用上，并只记一条汇总事件；再次失败不重复记录。"""
+
+        def seed(db, _session):
+            db.add_app("1000002")
+            db.add_app("2000003")
+
+        def setup(automation):
+            automation.app_name_statuses = {
+                "1000002": "not_logged_in",
+                "2000003": "not_logged_in",
+            }
+            automation.app_name_reasons = {
+                "1000002": "登录已失效，请先扫码登录后再获取",
+                "2000003": "登录已失效，请先扫码登录后再获取",
+            }
+
+        async with make_api(
+            tmp_path, session_cookie="sid-1", seed=seed, setup_automation=setup
+        ) as env:
+            await env.app.state.app_names.wait_idle()
+            listed = {a["app_id"]: a for a in (await env.client.get("/api/apps")).json()}
+            assert listed["1000002"]["name"] == ""
+            assert listed["1000002"]["name_status"] == "failed"
+            assert "登录已失效" in listed["1000002"]["name_message"]
+            assert listed["2000003"]["name_status"] == "failed"
+            failure_events = [
+                e for e in env.db.list_events(limit=50) if "获取" in e["message"] and "名称失败" in e["message"]
+            ]
+            assert len(failure_events) == 1
+            assert "2 个应用的名称失败" in failure_events[0]["message"]
+            assert "登录已失效" in failure_events[0]["message"]
+
+            # 手动再次获取、原因不变：不重复记事件
+            res = await env.client.post("/api/apps/fetch-names")
+            assert res.status_code == 200 and res.json()["count"] == 2
+            await env.app.state.app_names.wait_idle()
+            failure_events = [
+                e for e in env.db.list_events(limit=50) if "获取" in e["message"] and "名称失败" in e["message"]
+            ]
+            assert len(failure_events) == 1
+
+    async def test_manual_fetch_name_endpoint_and_reason_in_api(self, tmp_path):
+        async with make_api(tmp_path) as env:
+            await env.client.post("/api/apps", json={"input": "1000002"})
+            await env.app.state.app_names.wait_idle()
+            listed = (await env.client.get("/api/apps")).json()
+            assert listed[0]["name"] == ""
+            assert listed[0]["name_status"] == "failed"
+            assert "未找到应用名称" in listed[0]["name_message"]
+
+            env.automation.app_names["1000002"] = "影视插件"
+            res = await env.client.post("/api/apps/1000002/fetch-name")
+            assert res.status_code == 200
+            assert res.json()["queued"] is True
+            assert "已开始获取" in res.json()["message"]
+            await env.app.state.app_names.wait_idle()
+            listed = (await env.client.get("/api/apps")).json()
+            assert listed[0]["name"] == "影视插件"
+            assert listed[0]["name_status"] == "ok"
+            assert listed[0]["name_message"] == ""
+            assert listed[0]["name_checked_at"] is not None
+            assert any(
+                "已自动获取应用 1000002 的名称：影视插件" in e["message"]
+                for e in env.db.list_events(limit=50)
+            )
+
+            # 不存在的应用返回 404
+            missing = await env.client.post("/api/apps/9999999/fetch-name")
+            assert missing.status_code == 404
+
+    async def test_manual_name_is_never_overwritten_by_auto_fetch(self, tmp_path):
+        async with make_api(tmp_path) as env:
+            await env.client.post("/api/apps", json={"input": "1000002"})
+            await env.app.state.app_names.wait_idle()
+            res = await env.client.patch("/api/apps/1000002", json={"name": "我的应用"})
+            assert res.status_code == 200
+            assert res.json()["name_status"] == "manual"
+
+            # 手动命名的应用：单个重新获取被拒绝；批量获取也不会包含它
+            env.automation.app_names["1000002"] = "自动名字"
+            rejected = await env.client.post("/api/apps/1000002/fetch-name")
+            assert rejected.status_code == 400
+            assert "手动命名" in rejected.json()["detail"]
+            batch = await env.client.post("/api/apps/fetch-names")
+            assert batch.status_code == 200 and batch.json()["count"] == 0
+            assert "无需获取" in batch.json()["message"]
+            await env.app.state.app_names.wait_idle()
+            listed = (await env.client.get("/api/apps")).json()
+            assert listed[0]["name"] == "我的应用"
+            assert listed[0]["name_status"] == "manual"
+
+            # 清空名称后（回到未命名）可以重新自动获取
+            cleared = await env.client.patch("/api/apps/1000002", json={"name": ""})
+            assert cleared.status_code == 200 and cleared.json()["name_status"] == ""
+            batch = await env.client.post("/api/apps/fetch-names")
+            assert batch.status_code == 200 and batch.json()["queued"] == ["1000002"]
+            await env.app.state.app_names.wait_idle()
+            listed = (await env.client.get("/api/apps")).json()
+            assert listed[0]["name"] == "自动名字"
+
+    async def test_fetch_all_names_only_queues_unnamed_apps(self, tmp_path):
+        async with make_api(tmp_path) as env:
+            await env.client.post("/api/apps/batch", json={"input": "1000002, 2000003"})
+            await env.app.state.app_names.wait_idle()
+            await env.client.patch("/api/apps/2000003", json={"name": "手动"})
+            env.automation.app_names["1000002"] = "影视插件"
+            res = await env.client.post("/api/apps/fetch-names")
+            assert res.status_code == 200
+            data = res.json()
+            assert data["queued"] == ["1000002"] and data["count"] == 1
+            await env.app.state.app_names.wait_idle()
+            listed = {a["app_id"]: a for a in (await env.client.get("/api/apps")).json()}
+            assert listed["1000002"]["name"] == "影视插件"
+            assert listed["2000003"]["name"] == "手动"
+            again = await env.client.post("/api/apps/fetch-names")
+            assert again.json()["count"] == 0
+            assert "无需获取" in again.json()["message"]
+
+    async def test_name_fetches_are_serialized(self, tmp_path):
+        async with make_api(tmp_path, session_cookie="sid-1") as env:
+            env.automation.fetch_app_names_delay = 0.05
+            r1 = await env.client.post("/api/apps", json={"input": "1000002"})
+            r2 = await env.client.post("/api/apps", json={"input": "2000003"})
+            assert r1.status_code == 201 and r2.status_code == 201
+            await env.app.state.app_names.wait_idle()
+            assert env.automation.max_concurrent_fetches == 1
+            assert env.automation.fetch_app_name_calls
+
+    async def test_login_success_backfills_unnamed_apps(self, tmp_path):
+        async with make_api(tmp_path, session_cookie="sid-1") as env:
+            # 模拟已有应用（未命名）在登录成功后被回填
+            env.db.add_app("1000002")
+            env.automation.app_names["1000002"] = "影视插件"
+            queued = env.app.state.app_names.schedule(None, source="login")
+            assert queued == ["1000002"]
+            await env.app.state.app_names.wait_idle()
+            listed = (await env.client.get("/api/apps")).json()
+            assert listed[0]["name"] == "影视插件"
+            # 已有名称的应用不会被 login/startup 自动回填再次处理
+            assert env.app.state.app_names.schedule(None, source="login") == []
+            assert env.app.state.app_names.schedule(None, source="startup") == []
 
 
 class TestIpApi:

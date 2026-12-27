@@ -38,7 +38,7 @@ from wechatip.config import Settings  # noqa: E402
 from wechatip.db import Database  # noqa: E402
 from wechatip.main import create_app  # noqa: E402
 from wechatip.session import SessionStore  # noqa: E402
-from wechatip.wecom import UpdateResult  # noqa: E402
+from wechatip.wecom import AppNameOutcome, UpdateResult  # noqa: E402
 
 DEMO_IP = "203.0.113.25"
 DEMO_APPS = ("1000002", "2000003")
@@ -100,6 +100,24 @@ DEMO_APP_NAMES = {
 
 
 class DemoAutomation(FakeAutomation):
+    async def fetch_app_names(
+        self, app_ids: list[str], *, timeout_ms: int | None = None
+    ) -> dict[str, AppNameOutcome]:
+        await asyncio.sleep(0.15)
+        self.fetch_app_names_calls.append(list(app_ids))
+        outcomes: dict[str, AppNameOutcome] = {}
+        for app_id in app_ids:
+            self.fetch_app_name_calls.append(app_id)
+            name = DEMO_APP_NAMES.get(app_id)
+            if name:
+                outcomes[app_id] = AppNameOutcome(name=name)
+            else:
+                outcomes[app_id] = AppNameOutcome(
+                    status="not_found",
+                    reason="页面已改版，未找到应用名称（可在卡片上手动填写）",
+                )
+        return outcomes
+
     async def fetch_app_name(self, app_id: str, *, timeout_ms: int | None = None) -> str | None:
         await asyncio.sleep(0.15)
         self.fetch_app_name_calls.append(app_id)

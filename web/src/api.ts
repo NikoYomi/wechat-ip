@@ -164,6 +164,16 @@ export const api = {
       method: "PATCH",
       body: { name },
     }),
+  fetchAppName: (appId: string) =>
+    request<{ ok: boolean; queued: boolean; message: string }>(
+      `/apps/${encodeURIComponent(appId)}/fetch-name`,
+      { method: "POST" },
+    ),
+  fetchAllAppNames: () =>
+    request<{ ok: boolean; queued: string[]; count: number; message: string }>(
+      "/apps/fetch-names",
+      { method: "POST" },
+    ),
   deleteApp: (appId: string) =>
     request<{ ok: boolean; message: string }>(`/apps/${encodeURIComponent(appId)}`, {
       method: "DELETE",

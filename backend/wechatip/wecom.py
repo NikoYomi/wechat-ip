@@ -14,7 +14,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import logging
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -70,17 +73,106 @@ APP_BODY_HINTS: tuple[str, ...] = ("企业可信IP", "企业可信 IP", "可信I
 APP_ERROR_HINTS: tuple[str, ...] = ("应用不存在", "没有权限", "无权限", "已被禁用")
 
 # 应用详情页里的应用名称（不同版本页面结构可能不同，多个候选依次尝试；
-# 取不到时返回 None，由用户手动命名）。
+# 取不到时返回 None，由用户手动命名）。选择器之外还有「应用名称」标签附近的值、
+# 页面标题等兜底策略（见 _read_app_name）。
 APP_NAME_SELECTORS: tuple[str, ...] = (
     ".js_appName",
+    ".js_app_name",
     ".app_name",
     ".app-name",
     ".app_detail_name",
     ".app-detail-name",
+    ".app_card_name",
+    ".app_card_title",
+    ".mod_app_name",
+    ".app_detail_title",
     "[class*='appName']",
     "[class*='app_name']",
+    "[data-app-name]",
 )
 APP_NAME_MAX_LEN = 64
+APP_NAME_NO_SESSION_REASON = "尚未登录企业微信管理后台，请先扫码登录"
+APP_NAME_LOGIN_REASON = "登录已失效，请先扫码登录后再获取"
+APP_NAME_NOT_FOUND_REASON = "页面已改版，未找到应用名称（可在卡片上手动填写）"
+# 明显不是应用名称的通用文案（避免把导航/卡片标题误当成应用名称）。
+APP_NAME_REJECT_TEXTS: frozenset[str] = frozenset(
+    {
+        "应用管理",
+        "应用详情",
+        "自建应用",
+        "企业微信",
+        "企业微信管理后台",
+        "企业微信登录",
+        "微信插件",
+        "企业可信IP",
+        "企业可信 IP",
+        "可信IP",
+        "我的企业",
+        "通讯录",
+        "工作台",
+        "管理工具",
+        "配置",
+        "确定",
+        "取消",
+        "保存",
+        "编辑",
+    }
+)
+
+# 新版管理后台的路由形如 `#/apps/modApiApp/<应用编号>`（旧写法 `#apps/modApiApp/<id>`
+# 在部分版本会被重定向回首页）；应用管理列表页路由为 `#/apps`。
+APP_LIST_HASH = "#/apps"
+APP_ADMIN_HASH = "#/apps/modApiApp/"
+# 管理后台「应用管理」页自身会请求的应用总览接口（返回自建应用清单，含名称）。
+APP_LIST_API_PATH = "/wework_admin/getCorpApplication"
+# 应用列表接口响应里可能出现的应用编号/名称字段。
+_APP_ID_KEYS: tuple[str, ...] = ("app_id", "appid", "appId")
+_APP_AGENT_ID_KEYS: tuple[str, ...] = ("agentid", "agent_id", "agentId", "app_open_id", "appOpenId")
+_APP_NAME_KEYS: tuple[str, ...] = (
+    "name",
+    "app_name",
+    "appName",
+    "agent_name",
+    "agentName",
+    "title",
+)
+_DIGIT_APP_ID_RE = re.compile(r"^\d{4,20}$")
+_LOGIN_PAGE_MARKERS: tuple[str, ...] = (
+    "loginpage_wx",
+    "qrcode_login_img",
+    "ww_login_qrcode",
+    "login_qrcode",
+    "企业微信登录",
+)
+# 应用列表接口响应体上限（只解析 JSON，不落日志）。
+_MAX_JSON_BODY_CHARS = 2_000_000
+
+# 从「应用名称」标签附近取值：<label for> 指向的输入框、同父级输入框、或标签后的兄弟文本。
+_APP_NAME_LABEL_JS = """
+() => {
+  const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+  const labels = Array.from(document.querySelectorAll('label, dt, th, .label, [class*="label"], span, div'))
+    .filter((el) => norm(el.textContent) === '应用名称' && el.children.length === 0);
+  for (const label of labels) {
+    const forId = label.getAttribute && label.getAttribute('for');
+    if (forId) {
+      const el = document.getElementById(forId);
+      if (el && 'value' in el && norm(el.value)) return el.value;
+    }
+    const parent = label.parentElement;
+    if (!parent) continue;
+    const input = parent.querySelector('input, textarea');
+    if (input && norm(input.value)) return input.value;
+    let sib = label.nextElementSibling;
+    while (sib) {
+      const t = norm(sib.innerText || sib.textContent);
+      if (t && t !== '应用名称') return t;
+      sib = sib.nextElementSibling;
+    }
+  }
+  return '';
+}
+"""
 
 # 应用详情页「企业可信IP」的「配置」入口（参考插件已验证的 XPath）。
 CONFIG_LINK_XPATH = (
@@ -116,7 +208,28 @@ def frame_url(origin: str) -> str:
 
 
 def app_admin_url(origin: str, app_id: str) -> str:
+    """旧版应用详情页路由（更新可信 IP 流程沿用，保持与已验证的入口一致）。"""
     return f"{origin}{FRAME_PATH}#apps/modApiApp/{app_id}"
+
+
+def app_admin_url_v2(origin: str, app_id: str) -> str:
+    """新版管理后台的应用详情页路由（带斜杠的 `#/apps/...`）。"""
+    return f"{origin}{FRAME_PATH}{APP_ADMIN_HASH}{app_id}"
+
+
+def app_list_url(origin: str) -> str:
+    """新版管理后台的应用管理列表页路由。"""
+    return f"{origin}{FRAME_PATH}{APP_LIST_HASH}"
+
+
+def app_admin_urls(origin: str, app_id: str) -> tuple[str, str]:
+    """读取应用名称时依次尝试的应用详情页地址（新版优先，旧版兜底）。"""
+    return (app_admin_url_v2(origin, app_id), app_admin_url(origin, app_id))
+
+
+def admin_apps_api_url(origin: str) -> str:
+    """管理后台应用总览接口（应用管理页自身使用的 XHR，返回应用清单 JSON）。"""
+    return f"{origin}{APP_LIST_API_PATH}"
 
 
 def scrub_message(text: str, limit: int = 300) -> str:
@@ -133,6 +246,123 @@ def clean_app_name(text: Any) -> str:
     if not cleaned:
         return ""
     return cleaned[:APP_NAME_MAX_LEN]
+
+
+def looks_like_app_name(text: Any) -> bool:
+    """排除导航/按钮/占位提示等通用文案，只接受像应用名称的短文本。"""
+    name = clean_app_name(text)
+    if not name or len(name) > APP_NAME_MAX_LEN:
+        return False
+    if name in APP_NAME_REJECT_TEXTS:
+        return False
+    if name.startswith(("请输入", "请选择", "搜索")) or "管理后台" in name:
+        return False
+    return True
+
+
+def name_from_page_title(title: str) -> str:
+    """从页面标题提取应用名称（兜底策略）：去掉「 - 企业微信」等后缀与通用标题。"""
+    text = " ".join(str(title or "").split())
+    for suffix in (
+        " - 企业微信管理后台",
+        "_企业微信管理后台",
+        " 企业微信管理后台",
+        " - 企业微信",
+        "_企业微信",
+        "-企业微信",
+        " - 微信",
+    ):
+        if text.endswith(suffix):
+            text = text[: -len(suffix)].strip()
+            break
+    if "登录" in text or not looks_like_app_name(text):
+        return ""
+    return clean_app_name(text)
+
+
+def _iter_dicts(payload: Any):
+    """递归遍历 JSON 里的所有 dict。"""
+    if isinstance(payload, dict):
+        yield payload
+        for value in payload.values():
+            yield from _iter_dicts(value)
+    elif isinstance(payload, list):
+        for item in payload:
+            yield from _iter_dicts(item)
+
+
+def extract_app_name_map(payload: Any) -> dict[str, str]:
+    """从管理后台应用列表 JSON 里提取「应用编号/AgentId → 应用名称」映射。
+
+    兼容字段名：app_id / appid / appId（控制台应用编号）、agentid / agent_id /
+    agentId / app_open_id（AgentId，自建应用的 app_open_id 即 agentid），
+    以及 name / app_name / appName / agent_name / title。
+    """
+    names: dict[str, str] = {}
+    for entry in _iter_dicts(payload):
+        raw_name = ""
+        for key in _APP_NAME_KEYS:
+            value = entry.get(key)
+            if isinstance(value, str) and value.strip():
+                raw_name = value
+                break
+        if not raw_name:
+            continue
+        name = clean_app_name(raw_name)
+        if not looks_like_app_name(name):
+            continue
+        for key in _APP_ID_KEYS + _APP_AGENT_ID_KEYS:
+            value = entry.get(key)
+            if isinstance(value, bool) or value is None:
+                continue
+            text = str(value).strip()
+            if _DIGIT_APP_ID_RE.match(text):
+                names.setdefault(text, name)
+    return names
+
+
+def looks_like_login_html(text: str, url: str = "") -> bool:
+    """判断响应是不是被重定向/返回的登录页（会话失效）。"""
+    lowered_url = (url or "").lower()
+    if "loginpage" in lowered_url:
+        return True
+    head = (text or "")[:4000].lower()
+    if "<html" in head or "<!doctype" in head or "loginpage" in head:
+        return any(marker in head for marker in _LOGIN_PAGE_MARKERS)
+    return False
+
+
+def payload_indicates_logout(payload: Any) -> bool:
+    """管理后台接口用 errCode=-3 / errcode=42001 / outsession 表示会话失效。"""
+    if not isinstance(payload, dict):
+        return False
+    result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+    for key in ("errCode", "errcode", "err_code"):
+        value = result.get(key)
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text in ("0", ""):
+            continue
+        message = " ".join(
+            str(result.get("message") or result.get("errmsg") or "").split()
+        ).lower()
+        if text in ("-3", "42001", "40014") or "outsession" in message or "登录" in message or "login" in message:
+            return True
+    return False
+
+
+@dataclass
+class AppNameOutcome:
+    """单个应用名称获取结果：成功时 name 非空；失败时 reason 为简短中文原因。"""
+
+    name: str | None = None
+    status: str = "ok"  # ok | not_logged_in | timeout | not_found | error
+    reason: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return bool(self.name)
 
 
 class SessionExpiredError(Exception):
@@ -440,8 +670,9 @@ class WeComAutomation:
             )
         raise SessionCheckInconclusive(detail)
 
-    # ---------- 读取应用名称（尽力而为，失败返回 None 不阻塞添加） ----------
+    # ---------- 读取应用名称（多策略 + 可诊断原因；失败不阻塞添加/更新） ----------
     async def _read_app_name(self, page: Any) -> str | None:
+        """在应用详情页上按多策略读取应用名称：候选选择器 → 「应用名称」标签 → 页面标题。"""
         from playwright.async_api import Error as PlaywrightError
 
         for selector in APP_NAME_SELECTORS:
@@ -463,62 +694,414 @@ class WeComAutomation:
                 if not info.get("visible") and tag not in ("INPUT", "TEXTAREA"):
                     continue
                 name = clean_app_name(raw)
-                if name:
+                if looks_like_app_name(name):
                     return name
             except PlaywrightError:
                 continue
+        # 兜底 1：「应用名称」标签附近的输入框值 / 兄弟文本
+        try:
+            raw = await page.evaluate(_APP_NAME_LABEL_JS)
+            name = clean_app_name(raw)
+            if looks_like_app_name(name):
+                return name
+        except PlaywrightError:
+            pass
+        # 兜底 2：页面标题（如「影视插件 - 企业微信」）
+        try:
+            title = await page.title()
+        except PlaywrightError:
+            title = ""
+        name = name_from_page_title(title)
+        if name:
+            return name
         return None
 
-    async def fetch_app_name(self, app_id: str, *, timeout_ms: int | None = None) -> str | None:
-        """打开应用详情页读取应用名称（已登录且页面可读时）。
+    async def _persist_fresh_state(self, context: Any) -> None:
+        """页面/接口访问过程中企业微信可能轮换 cookie：及时落盘（与 update_app 一致）。"""
+        from playwright.async_api import Error as PlaywrightError
 
-        任何失败（未登录、超时、页面改版、网络错误）都返回 None，不抛异常，
-        由调用方决定稍后重试或让用户手动命名。
+        try:
+            fresh_state = await context.storage_state()
+        except PlaywrightError:
+            return
+        if fresh_state.get("cookies"):
+            self.save_session(fresh_state)
+
+    async def _fetch_names_from_admin_api(
+        self, storage_state: dict[str, Any]
+    ) -> tuple[dict[str, str], bool] | None:
+        """策略 1：直接请求管理后台「应用管理」页自身使用的应用清单接口。
+
+        返回 (应用编号→名称映射, 是否登录失效)；接口不可用（改版/网络错误/非 JSON）时返回 None，
+        由调用方继续尝试页面策略。
         """
         from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
 
-        storage_state = self.session.load()
-        if storage_state is None:
-            return None
-        context = await self.browser.new_context(storage_state=storage_state)
+        context = None
         try:
-            page = await context.new_page()
-            page.on("dialog", _auto_accept_dialog)
-            budget = self.page_timeout_ms if timeout_ms is None else max(500, int(timeout_ms))
-            try:
-                await page.goto(
-                    app_admin_url(self.settings.wecom_origin, app_id),
-                    wait_until="domcontentloaded",
-                    timeout=budget,
-                )
-            except PlaywrightTimeoutError:
-                return None
-            except PlaywrightError:
-                return None
-            state = await wait_page_ready(page, want="app", timeout_ms=budget)
-            if state == "login_required":
-                self.mark_expired()
-                return None
-            if state != "ready":
-                return None
-            # 页面加载过程中可能轮换 cookie：及时落盘（与 update_app 一致）
-            try:
-                fresh_state = await context.storage_state()
-                if fresh_state.get("cookies"):
-                    self.save_session(fresh_state)
-            except PlaywrightError:
-                pass
-            try:
-                return await self._read_app_name(page)
-            except Exception:  # noqa: BLE001 - 读取名称失败不影响主流程
-                return None
-        except Exception:  # noqa: BLE001 - 尽力而为，不向调用方抛错
+            context = await self.browser.new_context(storage_state=storage_state)
+            params = {
+                "lang": "zh_CN",
+                "f": "json",
+                "ajax": "1",
+                "timeZoneInfo[zone_offset]": "-8",
+                "random": f"{time.time():.6f}",
+            }
+            headers = {
+                "Accept": "application/json, text/javascript, */*; q=0.01",
+                "X-Requested-With": "XMLHttpRequest",
+                "Referer": frame_url(self.settings.wecom_origin),
+            }
+            url = admin_apps_api_url(self.settings.wecom_origin)
+            for method in ("post", "get"):
+                try:
+                    if method == "post":
+                        response = await context.request.post(
+                            url,
+                            params=params,
+                            headers=headers,
+                            timeout=min(self.page_timeout_ms, 20000),
+                        )
+                    else:
+                        response = await context.request.get(
+                            url,
+                            params=params,
+                            headers=headers,
+                            timeout=min(self.page_timeout_ms, 20000),
+                        )
+                    text = await response.text()
+                except (PlaywrightTimeoutError, PlaywrightError):
+                    continue
+                if looks_like_login_html(text, response.url):
+                    return ({}, True)
+                if response.status != 200:
+                    continue
+                stripped = text.lstrip()
+                if not stripped.startswith(("{", "[")):
+                    continue
+                try:
+                    payload = json.loads(stripped)
+                except ValueError:
+                    continue
+                if payload_indicates_logout(payload):
+                    return ({}, True)
+                names = extract_app_name_map(payload)
+                await self._persist_fresh_state(context)
+                return (names, False)
+            return None
+        except Exception:  # noqa: BLE001 - 兜底策略失败不抛错
             return None
         finally:
-            try:
-                await context.close()
-            except Exception:  # noqa: BLE001
-                pass
+            if context is not None:
+                with contextlib.suppress(Exception):
+                    await context.close()
+
+    async def _fetch_names_from_list_page(
+        self,
+        storage_state: dict[str, Any],
+        *,
+        timeout_ms: int,
+        want_ids: list[str],
+    ) -> tuple[dict[str, str], AppNameOutcome | None]:
+        """策略 2：打开应用管理列表页，捕获页面自身发出的应用清单 XHR（无需猜接口参数）。"""
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
+
+        found: dict[str, str] = {}
+        captured_count = 0
+        tasks: set[asyncio.Task[Any]] = set()
+        context = None
+        try:
+            context = await self.browser.new_context(storage_state=storage_state)
+            page = await context.new_page()
+            page.on("dialog", _auto_accept_dialog)
+            origin = self.settings.wecom_origin
+
+            async def capture(response: Any) -> None:
+                nonlocal captured_count
+                try:
+                    body = await response.text()
+                except Exception:  # noqa: BLE001
+                    return
+                if not body or len(body) > _MAX_JSON_BODY_CHARS:
+                    return
+                stripped = body.lstrip()
+                if not stripped.startswith(("{", "[")):
+                    return
+                head = stripped[:200000].lower()
+                if not any(key in head for key in ("agentid", "app_id", "appid", "app_open_id", "name")):
+                    return
+                try:
+                    payload = json.loads(stripped)
+                except ValueError:
+                    return
+                captured_count += 1
+                found.update(extract_app_name_map(payload))
+
+            def handle_response(response: Any) -> None:
+                try:
+                    if response.status != 200:
+                        return
+                    if response.request.resource_type not in ("xhr", "fetch"):
+                        return
+                    url = response.url or ""
+                    if origin not in url and "work.weixin.qq.com" not in url:
+                        return
+                except Exception:  # noqa: BLE001
+                    return
+                task = asyncio.create_task(capture(response))
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+
+            context.on("response", handle_response)
+            candidates = (app_list_url(origin), frame_url(origin))
+            deadline = time.monotonic() + max(0.5, timeout_ms / 1000)
+            ready_any = False
+            for url in candidates:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.3:
+                    break
+                remaining_ms = max(500, int(remaining * 1000))
+                try:
+                    if page.url == url:
+                        await page.reload(wait_until="domcontentloaded", timeout=remaining_ms)
+                    else:
+                        await page.goto(url, wait_until="domcontentloaded", timeout=remaining_ms)
+                except (PlaywrightTimeoutError, PlaywrightError):
+                    continue
+                state = await wait_page_ready(page, want="frame", timeout_ms=remaining_ms)
+                if state == "login_required":
+                    return ({}, AppNameOutcome(status="not_logged_in", reason=APP_NAME_LOGIN_REASON))
+                if state != "ready":
+                    continue
+                ready_any = True
+                # 等待列表页发出应用清单请求：先等网络安静（最多 3 秒），
+                # 再在截止前等捕获结果；拿到名称 / 收到过 JSON 且安静下来即继续
+                capture_deadline = time.monotonic() + min(max(1.0, timeout_ms / 1000), 10.0)
+                try:
+                    await page.wait_for_load_state(
+                        "networkidle",
+                        timeout=max(
+                            300, min(3000, int((capture_deadline - time.monotonic()) * 1000))
+                        ),
+                    )
+                except PlaywrightTimeoutError:
+                    pass
+                last_seen = captured_count
+                last_change = time.monotonic()
+                while time.monotonic() < capture_deadline:
+                    if want_ids and all(app_id in found for app_id in want_ids):
+                        break
+                    if captured_count != last_seen:
+                        last_seen = captured_count
+                        last_change = time.monotonic()
+                    elif captured_count and time.monotonic() - last_change > 0.8:
+                        break
+                    elif not captured_count and time.monotonic() - last_change > 0.5:
+                        break
+                    await asyncio.sleep(0.2)
+                if found:
+                    break
+            if tasks:
+                await asyncio.gather(*list(tasks), return_exceptions=True)
+            if found:
+                await self._persist_fresh_state(context)
+                return (dict(found), None)
+            if not ready_any:
+                return (
+                    {},
+                    AppNameOutcome(
+                        status="timeout",
+                        reason=(
+                            f"打开应用管理列表页超时（{round(self.settings.page_timeout)} 秒），"
+                            "可稍后点「重新获取」"
+                        ),
+                    ),
+                )
+            return ({}, None)
+        except Exception:  # noqa: BLE001 - 兜底策略失败不抛错
+            return ({}, None)
+        finally:
+            for task in list(tasks):
+                task.cancel()
+            if context is not None:
+                with contextlib.suppress(Exception):
+                    await context.close()
+
+    async def _fetch_name_from_detail_page(
+        self, storage_state: dict[str, Any], app_id: str, *, timeout_ms: int
+    ) -> AppNameOutcome:
+        """策略 3：逐个应用详情页读取名称（新版路由优先、旧版路由兜底）。"""
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
+
+        context = None
+        try:
+            context = await self.browser.new_context(storage_state=storage_state)
+            page = await context.new_page()
+            page.on("dialog", _auto_accept_dialog)
+            deadline = time.monotonic() + max(0.5, timeout_ms / 1000)
+            saw_ready = False
+            last_error = ""
+            for url in app_admin_urls(self.settings.wecom_origin, app_id):
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                if remaining_ms < 500:
+                    break
+                try:
+                    await page.goto(url, wait_until="domcontentloaded", timeout=remaining_ms)
+                except PlaywrightTimeoutError:
+                    last_error = "timeout"
+                    continue
+                except PlaywrightError as exc:
+                    last_error = "error:" + scrub_message(str(exc), 120)
+                    continue
+                # 路由被重定向走（例如旧版路由被重定向回首页）：立即换下一个路由，不白等超时
+                try:
+                    current_url = page.url
+                except PlaywrightError:
+                    current_url = ""
+                if "modApiApp" not in current_url:
+                    last_error = "redirected"
+                    continue
+                state = await wait_page_ready(
+                    page, want="app", timeout_ms=max(500, int((deadline - time.monotonic()) * 1000))
+                )
+                if state == "login_required":
+                    return AppNameOutcome(status="not_logged_in", reason=APP_NAME_LOGIN_REASON)
+                if state != "ready":
+                    last_error = "timeout"
+                    continue
+                saw_ready = True
+                await self._persist_fresh_state(context)
+                name = await self._read_app_name(page)
+                if name:
+                    return AppNameOutcome(name=name)
+                # 页面已就绪但没找到名称：换另一个路由也是同一页面，不再重复加载
+                break
+            if saw_ready:
+                body_text = ""
+                try:
+                    body_text = await page.locator("body").inner_text(timeout=800)
+                except PlaywrightError:
+                    pass
+                if any(hint in body_text for hint in APP_ERROR_HINTS):
+                    return AppNameOutcome(
+                        status="not_found", reason="应用不存在或没有管理权限，无法读取应用名称"
+                    )
+                return AppNameOutcome(status="not_found", reason=APP_NAME_NOT_FOUND_REASON)
+            if last_error.startswith("error:"):
+                return AppNameOutcome(
+                    status="error", reason="打开应用详情页失败：" + last_error.split(":", 1)[1]
+                )
+            return AppNameOutcome(
+                status="timeout",
+                reason=(
+                    f"打开应用详情页超时（{round(self.settings.page_timeout)} 秒），"
+                    "可稍后点「重新获取」"
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - 尽力而为，不向调用方抛错
+            return AppNameOutcome(status="error", reason="获取应用名称失败：" + scrub_message(str(exc), 120))
+        finally:
+            if context is not None:
+                with contextlib.suppress(Exception):
+                    await context.close()
+
+    async def fetch_app_names(
+        self,
+        app_ids: list[str],
+        *,
+        timeout_ms: int | None = None,
+        inter_app_delay: float = 1.0,
+    ) -> dict[str, AppNameOutcome]:
+        """批量获取应用名称（串行、多策略、可诊断），返回 应用ID → AppNameOutcome。
+
+        策略顺序：管理后台应用列表接口 → 应用管理列表页 XHR 捕获 → 逐个应用详情页
+        （多选择器 / 「应用名称」标签 / 页面标题）。未登录/登录失效时标记会话状态；
+        页面加载超时只记超时原因、不判定登录失效。任何失败都不抛异常。
+        """
+        ids: list[str] = []
+        for raw in app_ids or []:
+            app_id = str(raw or "").strip()
+            if app_id and app_id not in ids:
+                ids.append(app_id)
+        if not ids:
+            return {}
+        budget_ms = self.page_timeout_ms if timeout_ms is None else max(500, int(timeout_ms))
+        storage_state = self.session.load()
+        if storage_state is None:
+            return {
+                app_id: AppNameOutcome(status="not_logged_in", reason=APP_NAME_NO_SESSION_REASON)
+                for app_id in ids
+            }
+        if str(self.db.get_kv("session_status") or "") == "expired":
+            return {
+                app_id: AppNameOutcome(status="not_logged_in", reason=APP_NAME_LOGIN_REASON)
+                for app_id in ids
+            }
+
+        results: dict[str, AppNameOutcome] = {}
+        remaining = list(ids)
+
+        # 策略 1：管理后台内部应用列表接口（最快，不渲染页面）
+        api_result = await self._fetch_names_from_admin_api(storage_state)
+        if api_result is not None:
+            names, logged_out = api_result
+            if logged_out:
+                self.mark_expired()
+                return {
+                    app_id: AppNameOutcome(status="not_logged_in", reason=APP_NAME_LOGIN_REASON)
+                    for app_id in ids
+                }
+            for app_id in list(remaining):
+                name = names.get(app_id)
+                if name:
+                    results[app_id] = AppNameOutcome(name=name)
+                    remaining.remove(app_id)
+
+        # 策略 2：应用管理列表页（捕获页面自身发出的应用清单 XHR）
+        if remaining:
+            names, failure = await self._fetch_names_from_list_page(
+                storage_state, timeout_ms=budget_ms, want_ids=remaining
+            )
+            if failure is not None and failure.status == "not_logged_in":
+                self.mark_expired()
+                for app_id in remaining:
+                    results[app_id] = failure
+                remaining = []
+            else:
+                for app_id in list(remaining):
+                    name = names.get(app_id)
+                    if name:
+                        results[app_id] = AppNameOutcome(name=name)
+                        remaining.remove(app_id)
+
+        # 策略 3：逐个应用详情页（多选择器 / 「应用名称」标签 / 页面标题）
+        page_unavailable: AppNameOutcome | None = None
+        for index, app_id in enumerate(remaining):
+            if page_unavailable is not None:
+                results[app_id] = page_unavailable
+                continue
+            if index > 0 and inter_app_delay > 0:
+                await asyncio.sleep(inter_app_delay)
+            outcome = await self._fetch_name_from_detail_page(
+                storage_state, app_id, timeout_ms=budget_ms
+            )
+            results[app_id] = outcome
+            if outcome.status == "not_logged_in":
+                self.mark_expired()
+                page_unavailable = outcome
+            elif outcome.status == "timeout":
+                # 页面整体加载超时（弱性能/网络问题）：本轮不再逐个等待，避免 N × 45 秒
+                page_unavailable = outcome
+
+        for app_id in ids:
+            if app_id not in results:
+                results[app_id] = AppNameOutcome(status="not_found", reason=APP_NAME_NOT_FOUND_REASON)
+        return results
+
+    async def fetch_app_name(self, app_id: str, *, timeout_ms: int | None = None) -> str | None:
+        """读取单个应用的名称（兼容旧接口）；失败返回 None，原因见 fetch_app_names。"""
+        outcome = (await self.fetch_app_names([app_id], timeout_ms=timeout_ms)).get(str(app_id).strip())
+        return outcome.name if outcome is not None else None
 
     # ---------- 更新应用可信 IP ----------
     async def _visible_error_text(self, page: Any) -> str:

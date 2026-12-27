@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import logging
 import time
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
@@ -21,8 +19,6 @@ from .db import VALID_LEVELS, DuplicateAppError
 from .login import LoginFlowError
 from .notify import load_notify_config, public_notify_settings
 from .scheduler import BusyError
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api")
 APP_NAME_MAX_LEN = 64
@@ -182,43 +178,12 @@ def list_apps(request: Request) -> list[dict]:
     return [a.to_dict() for a in request.app.state.db.list_apps()]
 
 
-async def _fetch_app_name(app, app_id: str) -> None:
-    """后台尽力获取应用名称：成功且用户尚未命名时写入；失败静默（用户可手动命名）。"""
-    db = app.state.db
-    automation = getattr(app.state, "automation", None)
-    fetcher = getattr(automation, "fetch_app_name", None)
-    if fetcher is None:
-        return
-    sem = getattr(app.state, "app_name_sem", None)
-    if sem is None:
-        sem = asyncio.Semaphore(1)
-        app.state.app_name_sem = sem
-    try:
-        async with sem:
-            name = await fetcher(app_id)
-        name = str(name or "").strip()
-        if not name:
-            return
-        record = db.set_app_name_if_empty(app_id, name[:APP_NAME_MAX_LEN])
-        if record is not None:
-            db.add_event("info", "system", f"已自动获取应用 {app_id} 的名称：{record.name}")
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:  # noqa: BLE001 - 获取名称失败不影响添加/更新
-        logger.debug("自动获取应用 %s 名称失败: %s", app_id, exc)
-
-
 def _schedule_app_name_fetch(app, app_id: str) -> None:
-    automation = getattr(app.state, "automation", None)
-    if automation is None or not hasattr(automation, "fetch_app_name"):
+    """新添加应用后排队获取名称（后台串行执行，失败原因写在应用上）。"""
+    service = getattr(app.state, "app_names", None)
+    if service is None:
         return
-    tasks = getattr(app.state, "app_name_tasks", None)
-    if tasks is None:
-        tasks = set()
-        app.state.app_name_tasks = tasks
-    task = asyncio.create_task(_fetch_app_name(app, app_id))
-    tasks.add(task)
-    task.add_done_callback(tasks.discard)
+    service.schedule([app_id], source="add")
 
 
 @router.post("/apps", status_code=201)
@@ -329,6 +294,53 @@ def patch_app(request: Request, app_id: str, body: AppPatchBody) -> dict:
         db.add_event("info", "system", f"应用 {app_id} 已{'启用' if body.enabled else '停用'}")
     assert record is not None
     return record.to_dict()
+
+
+@router.post("/apps/fetch-names")
+async def fetch_all_app_names(request: Request) -> dict:
+    """为所有「名称为空」的应用排队获取名称（手动命名的不处理，不会覆盖）。"""
+    db = request.app.state.db
+    service = getattr(request.app.state, "app_names", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="应用名称获取服务未初始化")
+    targets = [a.app_id for a in db.list_apps() if not a.name and a.name_status != "manual"]
+    if not targets:
+        return {"ok": True, "queued": [], "count": 0, "message": "所有应用都已有名称，无需获取"}
+    queued = service.schedule(targets, source="manual", force=True)
+    if not queued:
+        return {
+            "ok": True,
+            "queued": [],
+            "count": 0,
+            "message": "应用名称正在获取中，请稍候…",
+        }
+    return {
+        "ok": True,
+        "queued": queued,
+        "count": len(queued),
+        "message": f"已开始获取 {len(queued)} 个应用的名称，请稍候…",
+    }
+
+
+@router.post("/apps/{app_id}/fetch-name")
+async def fetch_one_app_name(request: Request, app_id: str) -> dict:
+    """手动为单个应用重新获取名称（已手动命名的不会被自动覆盖）。"""
+    db = request.app.state.db
+    service = getattr(request.app.state, "app_names", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="应用名称获取服务未初始化")
+    record = db.get_app(app_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"应用 {app_id} 不存在")
+    if record.name_status == "manual":
+        raise HTTPException(
+            status_code=400,
+            detail="该应用已手动命名，自动获取不会覆盖手动名称；如需自动获取请先清空名称",
+        )
+    queued = service.schedule([app_id], source="manual", force=True)
+    if not queued:
+        return {"ok": True, "queued": False, "message": "该应用的名称正在获取中，请稍候…"}
+    return {"ok": True, "queued": True, "message": "已开始获取应用名称，请稍候…"}
 
 
 @router.delete("/apps/{app_id}")

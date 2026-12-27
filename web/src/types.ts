@@ -1,6 +1,7 @@
 export type SessionStatus = "valid" | "expired" | "unknown" | "none";
 export type LoginState = "idle" | "qr_pending" | "need_captcha" | "success" | "expired" | "error";
 export type AppStatus = "never" | "success" | "failed";
+export type AppNameStatus = "" | "pending" | "ok" | "failed" | "manual";
 export type EventLevel = "info" | "success" | "warning" | "error";
 export type EventCategory = "login" | "ip" | "update" | "system" | (string & {});
 
@@ -86,6 +87,9 @@ export interface AppRecord {
   id: number;
   app_id: string;
   name: string;
+  name_status: AppNameStatus;
+  name_message: string;
+  name_checked_at: number | null;
   enabled: boolean;
   last_status: AppStatus;
   last_message: string;

@@ -178,9 +178,12 @@ class TestBatchAppsApi:
             assert data["counts"] == {"added": 2, "skipped": 2, "invalid": 2}
             listed = [a["app_id"] for a in (await env.client.get("/api/apps")).json()]
             assert listed == ["1000002", "1000002", "2000003"]
-            event = env.db.list_events(limit=5)[0]
-            assert "批量添加应用：成功添加 2 个应用，跳过 2 个重复，2 个无效" in event["message"]
-            assert event["level"] == "info"
+            # 后台名称获取任务也可能同时记录事件，这里只确认批量添加事件已写入
+            events = env.db.list_events(limit=20)
+            batch_event = next(
+                e for e in events if "批量添加应用：成功添加 2 个应用，跳过 2 个重复，2 个无效" in e["message"]
+            )
+            assert batch_event["level"] == "info"
 
     async def test_all_invalid_returns_200_with_details(self, tmp_path):
         async with make_batch_api(tmp_path) as env:

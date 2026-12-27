@@ -167,16 +167,25 @@ class TestSettings:
 
     def test_page_and_action_timeout_overrides_and_validation(self):
         settings = Settings.from_env(
-            {"WECHATIP_PAGE_TIMEOUT": "60", "WECHATIP_ACTION_TIMEOUT": "20"}
+            {
+                "WECHATIP_PAGE_TIMEOUT": "60",
+                "WECHATIP_ACTION_TIMEOUT": "20",
+                "WECHATIP_APP_NAME_DELAY": "2.5",
+            }
         )
         assert settings.page_timeout == 60.0
         assert settings.action_timeout == 20.0
+        assert settings.app_name_delay == 2.5
+        assert Settings.from_env({}).app_name_delay == 1.0
         for env in (
             {"WECHATIP_PAGE_TIMEOUT": "1"},
             {"WECHATIP_PAGE_TIMEOUT": "9999"},
             {"WECHATIP_PAGE_TIMEOUT": "abc"},
             {"WECHATIP_ACTION_TIMEOUT": "0.5"},
             {"WECHATIP_ACTION_TIMEOUT": "9999"},
+            {"WECHATIP_APP_NAME_DELAY": "-1"},
+            {"WECHATIP_APP_NAME_DELAY": "31"},
+            {"WECHATIP_APP_NAME_DELAY": "abc"},
         ):
             with pytest.raises(ValueError):
                 Settings.from_env(env)
@@ -352,6 +361,65 @@ class TestAppNameStorageAndMigration:
             assert db.set_app_name_if_empty("1000002", "自动名").name == "自动名"
             assert db.set_app_name("9999999", "x") is None
             assert db.set_app_name_if_empty("9999999", "x") is None
+        finally:
+            db.close()
+
+    def test_old_0_1_5_apps_table_gets_name_status_columns(self, tmp_path):
+        """0.1.5 的旧库只有 name 列：升级后补充名称状态列，已命名应用标记为 manual。"""
+        import sqlite3
+
+        path = tmp_path / "old015.db"
+        conn = sqlite3.connect(path)
+        conn.executescript(
+            """
+            CREATE TABLE apps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                app_id TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_status TEXT NOT NULL DEFAULT 'never',
+                last_message TEXT NOT NULL DEFAULT '',
+                last_run_at REAL,
+                last_success_at REAL,
+                created_at REAL NOT NULL
+            );
+            INSERT INTO apps (app_id, name, enabled, created_at) VALUES ('1000002', '', 1, 1.0);
+            INSERT INTO apps (app_id, name, enabled, created_at) VALUES ('2000003', '已有名称', 1, 1.0);
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        db = Database(path)
+        try:
+            apps = {a.app_id: a for a in db.list_apps()}
+            assert apps["1000002"].name == "" and apps["1000002"].name_status == ""
+            assert apps["2000003"].name_status == "manual"
+            # 旧库中名称为空的应用可被自动获取写入
+            pending = db.mark_app_name_pending("1000002")
+            assert pending is not None and pending.name_status == "pending"
+            failed = db.record_app_name_failure("1000002", "页面已改版，未找到应用名称", ts=123.0)
+            assert failed is not None
+            assert failed.name_status == "failed"
+            assert failed.name_message == "页面已改版，未找到应用名称"
+            assert failed.name_checked_at == 123.0
+            ok = db.set_app_name_auto("1000002", "影视插件", ts=456.0)
+            assert ok is not None
+            assert ok.name == "影视插件" and ok.name_status == "ok"
+            assert ok.name_message == "" and ok.name_checked_at == 456.0
+            # 手动命名后自动获取/失败/排队都不会覆盖或改动
+            manual = db.set_app_name("2000003", "手动名")
+            assert manual is not None and manual.name_status == "manual"
+            assert db.set_app_name_auto("2000003", "自动名") is None
+            assert db.record_app_name_failure("2000003", "x") is None
+            assert db.mark_app_name_pending("2000003") is None
+            assert db.get_app("2000003").name == "手动名"
+            # 清空手动名称后可重新自动获取
+            cleared = db.set_app_name("2000003", "")
+            assert cleared is not None and cleared.name_status == "" and cleared.name_message == ""
+            auto = db.set_app_name_auto("2000003", "自动名")
+            assert auto is not None and auto.name == "自动名" and auto.name_status == "ok"
+            assert db.set_app_name_if_empty("2000003", "再一个") is None
         finally:
             db.close()
 

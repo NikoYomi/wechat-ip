@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import logging
 import time
@@ -14,6 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .api import router as api_router
+from .app_names import AppNameService
 from .auth import COOKIE_NAME, AuthService
 from .browser import BrowserManager
 from .callback import WeComCallbackService
@@ -78,13 +78,16 @@ def create_app(
                 # 清除「主动退出」静默与推送次数上限标记
                 notify_ref.handle_login_success()
             scheduler_ref = getattr(app.state, "scheduler", None)
-            if scheduler_ref is None:
-                return
-            try:
-                # 默认遵循 auto_update 设置：开启时自动同步，关闭时只检测
-                await scheduler_ref.run_ip_check()
-            except BusyError:
-                pass
+            if scheduler_ref is not None:
+                try:
+                    # 默认遵循 auto_update 设置：开启时自动同步，关闭时只检测
+                    await scheduler_ref.run_ip_check()
+                except BusyError:
+                    pass
+            # 登录成功后回填名称为空的应用（在 IP 检查之后执行，避免弱性能设备并发压垮）
+            name_service = getattr(app.state, "app_names", None)
+            if name_service is not None:
+                name_service.schedule(None, source="login")
 
         actual_login = login_manager or LoginManager(
             actual_automation, on_login_success=on_login_success
@@ -106,6 +109,13 @@ def create_app(
         )
         scheduler.on_session_invalid = notify.handle_session_invalid
         scheduler.on_ip_updated = notify.handle_ip_updated
+        app_names = AppNameService(
+            db,
+            session,
+            actual_automation,
+            delay=settings.app_name_delay,
+            busy_check=lambda: scheduler.busy,
+        )
         wecom_callback = WeComCallbackService(db, notify, actual_login, scheduler=scheduler)
         checker = version_checker or VersionChecker(
             current_version=get_version(),
@@ -125,6 +135,7 @@ def create_app(
         app.state.scheduler = scheduler
         app.state.notify = notify
         app.state.wecom_callback = wecom_callback
+        app.state.app_names = app_names
         app.state.version_checker = checker
         app.state.started_at = time.time()
 
@@ -133,16 +144,15 @@ def create_app(
             db.add_event("info", "system", "WeChatIP 已启动，后台检测与保活已开始")
         # 启动时检查会话：未登录/已过期且启用了通知 → 自动推送登录二维码
         await notify.startup()
+        # 启动后回填名称为空的应用（未登录/已失效时只记录原因，不开浏览器）
+        app_names.schedule(None, source="startup")
         try:
             yield
         finally:
             with contextlib.suppress(Exception):
                 await wecom_callback.shutdown()
-            for task in list(getattr(app.state, "app_name_tasks", set()) or set()):
-                task.cancel()
-            for task in list(getattr(app.state, "app_name_tasks", set()) or set()):
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
+            with contextlib.suppress(Exception):
+                await app_names.shutdown()
             with contextlib.suppress(Exception):
                 await notify.shutdown()
             await scheduler.stop()

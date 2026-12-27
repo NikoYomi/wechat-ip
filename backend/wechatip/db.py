@@ -21,6 +21,9 @@ CREATE TABLE IF NOT EXISTS apps (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     app_id TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL DEFAULT '',
+    name_status TEXT NOT NULL DEFAULT '',
+    name_message TEXT NOT NULL DEFAULT '',
+    name_checked_at REAL,
     enabled INTEGER NOT NULL DEFAULT 1,
     last_status TEXT NOT NULL DEFAULT 'never',
     last_message TEXT NOT NULL DEFAULT '',
@@ -71,12 +74,18 @@ class AppRecord:
     last_success_at: float | None
     created_at: float
     name: str = ""
+    name_status: str = ""  # "" 未获取过 | pending 获取中 | ok 自动获取 | failed 获取失败 | manual 手动命名
+    name_message: str = ""  # 获取失败时的简短中文原因（供界面展示）
+    name_checked_at: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "app_id": self.app_id,
             "name": self.name,
+            "name_status": self.name_status,
+            "name_message": self.name_message,
+            "name_checked_at": self.name_checked_at,
             "enabled": self.enabled,
             "last_status": self.last_status,
             "last_message": self.last_message,
@@ -92,6 +101,9 @@ class AppRecord:
             id=row["id"],
             app_id=row["app_id"],
             name=(row["name"] or "") if "name" in keys else "",
+            name_status=(row["name_status"] or "") if "name_status" in keys else "",
+            name_message=(row["name_message"] or "") if "name_message" in keys else "",
+            name_checked_at=row["name_checked_at"] if "name_checked_at" in keys else None,
             enabled=bool(row["enabled"]),
             last_status=row["last_status"],
             last_message=row["last_message"],
@@ -116,12 +128,27 @@ class Database:
             self._conn.commit()
 
     def _migrate(self) -> None:
-        """旧库升级：apps 表补充 name 列（空字符串表示尚未命名）。"""
+        """旧库升级：apps 表补充 name 列与名称获取状态列（空字符串表示尚未命名）。"""
         columns = {
             row["name"] for row in self._conn.execute("PRAGMA table_info(apps)").fetchall()
         }
         if "name" not in columns:
             self._conn.execute("ALTER TABLE apps ADD COLUMN name TEXT NOT NULL DEFAULT ''")
+        if "name_status" not in columns:
+            self._conn.execute(
+                "ALTER TABLE apps ADD COLUMN name_status TEXT NOT NULL DEFAULT ''"
+            )
+        if "name_message" not in columns:
+            self._conn.execute(
+                "ALTER TABLE apps ADD COLUMN name_message TEXT NOT NULL DEFAULT ''"
+            )
+        if "name_checked_at" not in columns:
+            self._conn.execute("ALTER TABLE apps ADD COLUMN name_checked_at REAL")
+        # 旧库里已经有手动/导入名称的记录标记为 manual，避免升级后被自动获取覆盖
+        self._conn.execute(
+            "UPDATE apps SET name_status = 'manual' "
+            "WHERE (name_status IS NULL OR name_status = '') AND name IS NOT NULL AND name != ''"
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -185,9 +212,14 @@ class Database:
         return AppRecord.from_row(row)
 
     def set_app_name(self, app_id: str, name: str) -> AppRecord | None:
+        """手动编辑应用名称：标记为 manual（自动获取不会覆盖）；清空则回到未命名状态。"""
+        status = "manual" if name else ""
         with self._lock:
             cur = self._conn.execute(
-                "UPDATE apps SET name = ? WHERE app_id = ?", (name, app_id)
+                "UPDATE apps SET name = ?, name_status = ?, name_message = '', "
+                "name_checked_at = CASE WHEN ? = 'manual' THEN name_checked_at ELSE NULL END "
+                "WHERE app_id = ?",
+                (name, status, status, app_id),
             )
             self._conn.commit()
             if cur.rowcount == 0:
@@ -197,10 +229,58 @@ class Database:
 
     def set_app_name_if_empty(self, app_id: str, name: str) -> AppRecord | None:
         """自动获取的名称只在用户尚未手动命名（name 为空）时写入。"""
+        ts = time.time()
         with self._lock:
             cur = self._conn.execute(
-                "UPDATE apps SET name = ? WHERE app_id = ? AND (name IS NULL OR name = '')",
-                (name, app_id),
+                "UPDATE apps SET name = ?, name_status = 'ok', name_message = '', "
+                "name_checked_at = ? WHERE app_id = ? AND (name IS NULL OR name = '')",
+                (name, ts, app_id),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute("SELECT * FROM apps WHERE app_id = ?", (app_id,)).fetchone()
+        return AppRecord.from_row(row)
+
+    def set_app_name_auto(self, app_id: str, name: str, ts: float | None = None) -> AppRecord | None:
+        """写入自动获取的名称：不覆盖手动命名（name_status='manual'）。"""
+        checked_at = time.time() if ts is None else ts
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE apps SET name = ?, name_status = 'ok', name_message = '', "
+                "name_checked_at = ? WHERE app_id = ? AND (name_status IS NULL OR name_status != 'manual')",
+                (name, checked_at, app_id),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute("SELECT * FROM apps WHERE app_id = ?", (app_id,)).fetchone()
+        return AppRecord.from_row(row)
+
+    def mark_app_name_pending(self, app_id: str) -> AppRecord | None:
+        """标记应用名称正在后台获取（不改变已有名称与上次原因，手动命名的不处理）。"""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE apps SET name_status = 'pending' "
+                "WHERE app_id = ? AND (name_status IS NULL OR name_status != 'manual')",
+                (app_id,),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute("SELECT * FROM apps WHERE app_id = ?", (app_id,)).fetchone()
+        return AppRecord.from_row(row)
+
+    def record_app_name_failure(
+        self, app_id: str, reason: str, ts: float | None = None
+    ) -> AppRecord | None:
+        """记录名称获取失败的中文原因（不覆盖手动命名，不清除已有名称）。"""
+        checked_at = time.time() if ts is None else ts
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE apps SET name_status = 'failed', name_message = ?, name_checked_at = ? "
+                "WHERE app_id = ? AND (name_status IS NULL OR name_status != 'manual')",
+                (reason[:300], checked_at, app_id),
             )
             self._conn.commit()
             if cur.rowcount == 0:

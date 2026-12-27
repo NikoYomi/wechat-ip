@@ -362,6 +362,118 @@ class TestFetchAppName:
             events = [e["message"] for e in env.db.list_events(limit=20)]
             assert any("登录已失效" in m for m in events)
 
+    async def test_fetch_app_names_returns_outcomes_for_multiple_apps(self, tmp_path):
+        """一次调用获取多个应用名称（管理后台应用清单接口），逐个给出结果与原因。"""
+        state = mock_wecom.MockWecomState(
+            app_ips={"1000002": [], "2000003": []},
+            app_names={"1000002": "影视插件", "2000003": "消息助手"},
+        )
+        async with make_env(tmp_path, state=state) as env:
+            await do_login(env)
+            outcomes = await env.automation.fetch_app_names(
+                ["1000002", "2000003", "3000004"], inter_app_delay=0
+            )
+            assert outcomes["1000002"].ok and outcomes["1000002"].name == "影视插件"
+            assert outcomes["2000003"].ok and outcomes["2000003"].name == "消息助手"
+            assert outcomes["3000004"].name is None
+            assert outcomes["3000004"].status == "not_found"
+            assert "应用不存在" in outcomes["3000004"].reason
+
+    async def test_fetch_app_names_without_session_reports_login_reason(self, tmp_path):
+        state = mock_wecom.MockWecomState(app_names={"1000002": "影视插件"})
+        async with make_env(tmp_path, state=state) as env:
+            assert env.session.load() is None
+            outcomes = await env.automation.fetch_app_names(["1000002"])
+            assert outcomes["1000002"].name is None
+            assert outcomes["1000002"].status == "not_logged_in"
+            assert "尚未登录" in outcomes["1000002"].reason
+
+    async def test_fetch_app_names_expired_reports_reason(self, tmp_path):
+        state = mock_wecom.MockWecomState(app_names={"1000002": "影视插件"})
+        async with make_env(tmp_path, state=state) as env:
+            await do_login(env)
+            state.expire_all_sessions()
+            outcomes = await env.automation.fetch_app_names(["1000002"])
+            assert outcomes["1000002"].status == "not_logged_in"
+            assert "登录已失效" in outcomes["1000002"].reason
+            assert env.db.get_kv("session_status") == "expired"
+
+    async def test_fetch_names_falls_back_to_list_page_xhr(self, tmp_path):
+        """直连接口不可用时，从应用管理列表页自身发出的 XHR 捕获应用清单。"""
+        state = mock_wecom.MockWecomState(
+            app_names={"1000002": "影视插件"}, app_list_direct_api=False
+        )
+        async with make_env(tmp_path, state=state) as env:
+            await do_login(env)
+            outcomes = await env.automation.fetch_app_names(["1000002"], inter_app_delay=0)
+            assert outcomes["1000002"].name == "影视插件"
+            assert any(path.startswith("/wework_admin/api/apps") for _, path in state.requests)
+            # 列表页已拿到名称，无需再打开应用详情页
+            assert not any("/wework_admin/api/app?" in path for _, path in state.requests)
+
+    async def test_fetch_names_falls_back_to_detail_page_selector(self, tmp_path):
+        """接口与列表页都不可用时，逐个打开应用详情页按选择器读取。"""
+        state = mock_wecom.MockWecomState(
+            app_names={"1000002": "影视插件"},
+            app_list_direct_api=False,
+            app_list_page_xhr=False,
+        )
+        async with make_env(tmp_path, state=state) as env:
+            await do_login(env)
+            outcomes = await env.automation.fetch_app_names(["1000002"], inter_app_delay=0)
+            assert outcomes["1000002"].name == "影视插件"
+            assert any("/wework_admin/api/app?" in path for _, path in state.requests)
+
+    async def test_fetch_names_label_and_title_fallbacks(self, tmp_path):
+        """详情页没有 .app_name 时，兜底读取「应用名称」标签附近的输入框或页面标题。"""
+        for style in ("label", "title"):
+            state = mock_wecom.MockWecomState(
+                app_names={"1000002": "影视插件"},
+                app_list_direct_api=False,
+                app_list_page_xhr=False,
+                app_name_style=style,
+            )
+            async with make_env(tmp_path / style, state=state) as env:
+                await do_login(env)
+                outcomes = await env.automation.fetch_app_names(["1000002"], inter_app_delay=0)
+                assert outcomes["1000002"].name == "影视插件", f"style={style}"
+
+    async def test_fetch_names_not_found_reports_page_changed_reason(self, tmp_path):
+        state = mock_wecom.MockWecomState(
+            app_names={"1000002": ""},
+            app_list_direct_api=False,
+            app_list_page_xhr=False,
+            app_name_style="none",
+        )
+        async with make_env(tmp_path, state=state) as env:
+            await do_login(env)
+            outcomes = await env.automation.fetch_app_names(["1000002"], inter_app_delay=0)
+            assert outcomes["1000002"].name is None
+            assert outcomes["1000002"].status == "not_found"
+            assert "未找到应用名称" in outcomes["1000002"].reason
+
+    async def test_fetch_names_timeout_reports_reason_without_expiring_session(self, tmp_path):
+        """页面慢/超时只给出超时原因，不误判登录失效；多个应用也不会逐个等满超时。"""
+        state = mock_wecom.MockWecomState(
+            app_names={"1000002": "影视插件", "2000003": "消息助手"},
+            app_list_direct_api=False,
+            app_list_page_xhr=False,
+        )
+        async with make_env(tmp_path, state=state, page_timeout=0.8, action_timeout=0.5) as env:
+            await do_login(env)
+            state.frame_render_delay_ms = 60000
+            started = time.monotonic()
+            outcomes = await env.automation.fetch_app_names(
+                ["1000002", "2000003"], inter_app_delay=0
+            )
+            elapsed = time.monotonic() - started
+            for app_id in ("1000002", "2000003"):
+                assert outcomes[app_id].name is None
+                assert outcomes[app_id].status == "timeout"
+                assert "超时" in outcomes[app_id].reason
+            assert env.db.get_kv("session_status") == "valid"
+            assert elapsed < 6.0, f"超时后不应逐个应用重复等待，实际 {elapsed:.2f}s"
+
 
 class TestSlowRenderAndDiagnostics:
     async def test_url_diag_strips_query_and_keeps_hash(self):

@@ -23,6 +23,7 @@ import {
   IconInfo,
   IconPencil,
   IconPlus,
+  IconRefresh,
   IconTrash,
   IconXCircle,
 } from "../icons";
@@ -61,6 +62,7 @@ export function AppsPage({
   const [nameDraft, setNameDraft] = useState("");
   const [nameError, setNameError] = useState<string | null>(null);
   const [nameSaving, setNameSaving] = useState(false);
+  const [nameFetching, setNameFetching] = useState<string | null>(null);
   const refreshTimers = useRef<number[]>([]);
 
   useEffect(() => {
@@ -69,6 +71,23 @@ export function AppsPage({
       refreshTimers.current = [];
     };
   }, []);
+
+  const anyNamePending = apps?.some((app) => app.name_status === "pending") ?? false;
+  const anyUnnamed = apps?.some((app) => !app.name) ?? false;
+
+  useEffect(() => {
+    if (!anyNamePending) return;
+    // 后台正在串行获取名称（弱性能设备可能较慢）：短间隔刷新直到不再是 pending（最长 90 秒）
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      if (Date.now() - startedAt > 90_000) {
+        window.clearInterval(timer);
+        return;
+      }
+      void onChanged();
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [anyNamePending, onChanged]);
 
   const preview = previewAppBatch(input);
   const hasInput = input.trim() !== "";
@@ -169,6 +188,32 @@ export function AppsPage({
     }
   };
 
+  const handleFetchName = async (app: AppRecord) => {
+    setNameFetching(app.app_id);
+    try {
+      const res = await api.fetchAppName(app.app_id);
+      pushToast("info", res.message || "已开始获取应用名称，请稍候…");
+      await onChanged();
+    } catch (err) {
+      pushToast("error", errorMessage(err));
+    } finally {
+      setNameFetching(null);
+    }
+  };
+
+  const handleFetchAllNames = async () => {
+    setNameFetching("all");
+    try {
+      const res = await api.fetchAllAppNames();
+      pushToast("info", res.message || "已开始获取应用名称，请稍候…");
+      await onChanged();
+    } catch (err) {
+      pushToast("error", errorMessage(err));
+    } finally {
+      setNameFetching(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <PageHeader
@@ -218,7 +263,7 @@ export function AppsPage({
             <code className="rounded bg-ink/5 px-1 py-0.5 font-mono text-[11px]">
               #apps/modApiApp/&lt;应用ID&gt;
             </code>
-            ），用英文/中文逗号（, ，）、分号（; ；）、顿号（、）、空格或换行分隔；重复的自动跳过，无效项逐条提示原因。添加后会自动尝试读取应用名称，读取不到时可以在卡片上手动「编辑名称」。
+            ），用英文/中文逗号（, ，）、分号（; ；）、顿号（、）、空格或换行分隔；重复的自动跳过，无效项逐条提示原因。添加后会自动尝试读取应用名称（已有的未命名应用会在启动/登录后自动回填，也可点「获取名称」/「重新获取」）；读取失败时卡片会显示原因，也可以手动「编辑名称」。
           </p>
           <p className="min-h-5 text-xs text-ink-muted" aria-live="polite">
             {preview.ids.length > 0 ? (
@@ -304,11 +349,25 @@ export function AppsPage({
       </Card>
 
       <section aria-labelledby="apps-list-title" className="space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 id="apps-list-title" className="text-base font-semibold tracking-tight text-ink">
             已配置的应用
           </h2>
-          {apps ? <span className="text-xs text-ink-muted">共 {apps.length} 个</span> : null}
+          <div className="flex items-center gap-2">
+            {apps ? <span className="text-xs text-ink-muted">共 {apps.length} 个</span> : null}
+            {apps && anyUnnamed ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={nameFetching === "all"}
+                disabled={nameFetching !== null || anyNamePending}
+                onClick={() => void handleFetchAllNames()}
+                icon={<IconRefresh className="h-3.5 w-3.5" />}
+              >
+                获取全部名称
+              </Button>
+            ) : null}
+          </div>
         </div>
 
         {apps === null ? (
@@ -412,6 +471,21 @@ export function AppsPage({
                           <p className="mt-0.5 font-mono text-xs text-ink-muted">
                             应用编号：{app.app_id}
                           </p>
+                          {app.name_status === "pending" ? (
+                            <p
+                              className="mt-1 flex items-center gap-1.5 text-xs text-info"
+                              role="status"
+                            >
+                              <IconRefresh className="h-3.5 w-3.5 animate-spin" />
+                              {app.name ? "正在重新获取应用名称…" : "正在获取应用名称…"}
+                            </p>
+                          ) : null}
+                          {!app.name && app.name_status === "failed" && app.name_message ? (
+                            <p className="mt-1 flex items-start gap-1.5 text-xs leading-relaxed text-ink-muted [overflow-wrap:anywhere]">
+                              <IconAlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn" />
+                              <span>未获取到名称：{app.name_message}</span>
+                            </p>
+                          ) : null}
                         </>
                       )}
                     </div>
@@ -441,16 +515,39 @@ export function AppsPage({
                   </p>
 
                   <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      disabled={busy || editingName || nameSaving}
-                      onClick={() => startEditName(app)}
-                      icon={<IconPencil className="h-3.5 w-3.5" />}
-                      aria-label={`编辑应用名称 ${app.app_id}`}
-                    >
-                      编辑名称
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={busy || editingName || nameSaving}
+                        onClick={() => startEditName(app)}
+                        icon={<IconPencil className="h-3.5 w-3.5" />}
+                        aria-label={`编辑应用名称 ${app.app_id}`}
+                      >
+                        编辑名称
+                      </Button>
+                      {app.name_status !== "manual" ? (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          loading={nameFetching === app.app_id}
+                          disabled={
+                            busy ||
+                            editingName ||
+                            nameSaving ||
+                            nameFetching !== null ||
+                            app.name_status === "pending"
+                          }
+                          onClick={() => void handleFetchName(app)}
+                          icon={<IconRefresh className="h-3.5 w-3.5" />}
+                          aria-label={`${
+                            !app.name && app.name_status !== "failed" ? "获取" : "重新获取"
+                          }应用名称 ${app.app_id}`}
+                        >
+                          {!app.name && app.name_status !== "failed" ? "获取名称" : "重新获取"}
+                        </Button>
+                      ) : null}
+                    </div>
                     <div className="flex flex-wrap items-center gap-2">
                       <div className="flex items-center gap-1.5">
                         <span className="text-xs text-ink-muted">

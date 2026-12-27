@@ -51,6 +51,9 @@ class MockWecomState:
         captcha_code: str = "123456",
         app_ips: dict[str, list[str]] | None = None,
         app_names: dict[str, str] | None = None,
+        app_name_style: str = "selector",
+        app_list_direct_api: bool = True,
+        app_list_page_xhr: bool = True,
         save_behavior: str = "ok",  # ok | fail | stuck | silent_drop
         save_error: str = "保存失败：企业可信IP数量超出上限",
         max_ips: int = 3,
@@ -69,6 +72,12 @@ class MockWecomState:
         )
         # 应用详情页展示的应用名称（未配置的应用页面不渲染名称元素，模拟「取不到名称」）
         self.app_names: dict[str, str] = dict(app_names or {})
+        # 应用名称的页面渲染方式：selector（.app_name）/ label（应用名称标签+输入框）/
+        # title（仅页面标题）/ none（不展示）
+        self.app_name_style: str = app_name_style
+        # 应用列表接口开关：direct=直接请求 getCorpApplication；page=应用管理列表页自身的 XHR
+        self.app_list_direct_api: bool = app_list_direct_api
+        self.app_list_page_xhr: bool = app_list_page_xhr
         self.save_behavior = save_behavior
         self.save_error = save_error
         self.max_ips = max_ips
@@ -178,12 +187,54 @@ class MockWecomServer:
                     return {}
 
             # ---------- 路由 ----------
+            def _app_list_payload(self) -> dict:
+                state = server_ref.state
+                with state.lock:
+                    entries = []
+                    for app_id in state.app_ips:
+                        name = state.app_names.get(app_id, "")
+                        entries.append(
+                            {
+                                "app_id": app_id,
+                                "app_open_id": app_id,
+                                "name": name,
+                            }
+                        )
+                return {"result": {"errCode": 0, "message": ""}, "data": {"openapi_apps": entries}}
+
+            def _check_login(self) -> bool:
+                """未登录时模拟后台重定向到登录页（会话失效）。"""
+                if self._valid_sid():
+                    return True
+                self._redirect("/wework_admin/loginpage_wx?from=myhome")
+                return False
+
             def do_GET(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
                 path = parsed.path
                 state = server_ref.state
                 with state.lock:
                     state.requests.append(("GET", self.path))
+
+                if path == "/wework_admin/getCorpApplication":
+                    with state.lock:
+                        enabled = state.app_list_direct_api
+                    if not enabled:
+                        return self._json(404, {"ok": False, "message": "not found"})
+                    if not self._check_login():
+                        return
+                    return self._json(200, self._app_list_payload())
+
+                if path == "/wework_admin/api/apps":
+                    with state.lock:
+                        enabled = state.app_list_page_xhr
+                    if not self._valid_sid():
+                        return self._json(
+                            200, {"result": {"errCode": -3, "message": "outsession"}}
+                        )
+                    if not enabled:
+                        return self._json(404, {"ok": False, "message": "not found"})
+                    return self._json(200, self._app_list_payload())
 
                 if path == "/wework_admin/loginpage_wx":
                     with state.lock:
@@ -226,11 +277,15 @@ class MockWecomServer:
                     headers: dict[str, str] = {}
                     delay_ms = state.next_frame_delay_ms()
                     with state.lock:
+                        name_style = state.app_name_style
                         if state.rotate_cookie_on_frame:
                             state.sessions.pop(sid, None)
                             new_sid = state._new_session()
                             headers["Set-Cookie"] = f"sid={new_sid}; Path=/; Max-Age=3600"
-                    return self._html(200, frame_html_with_delay(delay_ms), headers)
+                    html = frame_html_with_delay(delay_ms).replace(
+                        "__APP_NAME_STYLE__", name_style
+                    )
+                    return self._html(200, html, headers)
 
                 if path == "/wework_admin/api/app":
                     if not self._valid_sid():
@@ -257,6 +312,14 @@ class MockWecomServer:
                 state = server_ref.state
                 with state.lock:
                     state.requests.append(("POST", self.path))
+                if path == "/wework_admin/getCorpApplication":
+                    with state.lock:
+                        enabled = state.app_list_direct_api
+                    if not enabled:
+                        return self._json(404, {"ok": False, "message": "not found"})
+                    if not self._check_login():
+                        return
+                    return self._json(200, self._app_list_payload())
                 body = self._read_json()
 
                 if path == "/qr_frame/captcha":
@@ -441,8 +504,30 @@ FRAME_PAGE_HTML = """<!doctype html>
   <script>
   (function () {
     var root = document.getElementById('app_root');
-    var m = (location.hash || '').match(/modApiApp\\/(\\d+)/);
-    if (!m) return;
+    var nameStyle = "__APP_NAME_STYLE__";
+    function esc(s) {
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+    var hash = location.hash || '';
+    var m = hash.match(/modApiApp\\/(\\d+)/);
+    if (!m) {
+      // 应用管理列表页（#/apps 或 #apps）：页面自身请求应用清单接口
+      if (hash === '' || hash === '#' || /^#\\/?apps\\/?$/.test(hash)) {
+        fetch('/wework_admin/api/apps', { credentials: 'include' })
+          .then(function (r) { return r.json(); })
+          .then(function (d) {
+            var apps = (d && d.data && d.data.openapi_apps) || [];
+            root.innerHTML = '<div class="app_list">' + apps.map(function (a) {
+              return '<div class="app_index_item"><div class="app_index_item_title">' +
+                esc(a.name || '') + '</div></div>';
+            }).join('') + '</div>';
+          })
+          .catch(function () {});
+      }
+      return;
+    }
     var appId = m[1];
     fetch('/wework_admin/api/app?id=' + encodeURIComponent(appId), { credentials: 'include' })
       .then(function (r) { return r.json(); })
@@ -453,10 +538,17 @@ FRAME_PAGE_HTML = """<!doctype html>
         }
         var nameHtml = '';
         if (d.name) {
-          var nameEl = document.createElement('h2');
-          nameEl.className = 'app_name';
-          nameEl.textContent = d.name;
-          nameHtml = nameEl.outerHTML;
+          if (nameStyle === 'selector') {
+            var nameEl = document.createElement('h2');
+            nameEl.className = 'app_name';
+            nameEl.textContent = d.name;
+            nameHtml = nameEl.outerHTML;
+          } else if (nameStyle === 'label') {
+            nameHtml = '<div class="form_row"><label for="app-name-input">应用名称</label>' +
+              '<input id="app-name-input" value="' + esc(d.name) + '"></div>';
+          } else if (nameStyle === 'title') {
+            document.title = d.name + ' - 企业微信';
+          }
         }
         root.innerHTML =
           nameHtml +

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 
 from wechatip.ip_service import IpDetection
 from wechatip.login import LoginFlowError
-from wechatip.wecom import UpdateResult
+from wechatip.wecom import AppNameOutcome, UpdateResult
 
 
 class FakeDetector:
@@ -61,14 +62,46 @@ class FakeAutomation:
         self.update_calls: list[tuple[str, list[str]]] = []
         self.mark_expired_calls = 0
         self.clear_session_calls = 0
-        # 应用名称自动获取替身：app_id -> 名称；未配置的返回 None（模拟取不到）
+        # 应用名称自动获取替身：app_id -> 名称；未配置的返回失败结果（模拟取不到）
         self.app_names: dict[str, str] = {}
+        self.app_name_reasons: dict[str, str] = {}
+        self.app_name_statuses: dict[str, str] = {}
         self.fetch_app_name_calls: list[str] = []
+        self.fetch_app_names_calls: list[list[str]] = []
+        self.fetch_app_names_delay: float = 0.0
+        self.max_concurrent_fetches: int = 0
+        self._fetch_active: int = 0
 
     async def fetch_app_name(self, app_id: str, *, timeout_ms: int | None = None) -> str | None:
         self.fetch_app_name_calls.append(app_id)
         name = self.app_names.get(app_id)
         return str(name) if name else None
+
+    async def fetch_app_names(
+        self, app_ids: list[str], *, timeout_ms: int | None = None
+    ) -> dict[str, AppNameOutcome]:
+        self.fetch_app_names_calls.append(list(app_ids))
+        self._fetch_active += 1
+        self.max_concurrent_fetches = max(self.max_concurrent_fetches, self._fetch_active)
+        try:
+            if self.fetch_app_names_delay:
+                await asyncio.sleep(self.fetch_app_names_delay)
+            outcomes: dict[str, AppNameOutcome] = {}
+            for app_id in app_ids:
+                self.fetch_app_name_calls.append(app_id)
+                name = self.app_names.get(app_id)
+                if name:
+                    outcomes[app_id] = AppNameOutcome(name=str(name))
+                else:
+                    outcomes[app_id] = AppNameOutcome(
+                        status=self.app_name_statuses.get(app_id, "not_found"),
+                        reason=self.app_name_reasons.get(
+                            app_id, "页面已改版，未找到应用名称（可在卡片上手动填写）"
+                        ),
+                    )
+            return outcomes
+        finally:
+            self._fetch_active -= 1
 
     async def keepalive(self) -> bool:
         self.keepalive_calls += 1
