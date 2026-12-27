@@ -47,6 +47,9 @@ export interface NotifySettingsInfo {
   base_url: string;
   has_secret: boolean;
   configured: boolean;
+  has_callback_token: boolean;
+  has_callback_aes_key: boolean;
+  callback_configured: boolean;
   max_qr_pushes: number;
   min_interval: number;
   active: boolean;

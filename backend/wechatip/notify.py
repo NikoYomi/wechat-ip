@@ -24,6 +24,7 @@ from .config import Settings
 from .db import Database
 from .session import SessionStore
 from .wecom import scrub_message
+from .wecom_crypto import validate_callback_aes_key, validate_callback_token
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +35,16 @@ LOGOUT_SUPPRESS_KV_KEY = "notify_logout_suppressed"
 
 # access_token 无效 / 过期：清掉缓存并重试一次
 _TOKEN_INVALID_ERRCODES = (40014, 42001)
-_ALLOWED_PATCH_KEYS = {"enabled", "corpid", "agent_id", "secret", "touser", "base_url"}
+_ALLOWED_PATCH_KEYS = {
+    "enabled",
+    "corpid",
+    "agent_id",
+    "secret",
+    "touser",
+    "base_url",
+    "callback_token",
+    "callback_aes_key",
+}
 _TOUSER_RE = re.compile(r"@all|[A-Za-z0-9_.@-]+(\|[A-Za-z0-9_.@-]+)*")
 
 
@@ -54,12 +64,25 @@ class NotifyConfig:
     secret: str = ""
     touser: str = "@all"
     base_url: str = ""
+    callback_token: str = ""
+    callback_aes_key: str = ""
     max_qr_pushes: int = 5
     min_interval: int = 30
 
     @property
     def configured(self) -> bool:
         return bool(self.corpid and self.agent_id and self.secret and self.touser)
+
+    @property
+    def callback_configured(self) -> bool:
+        """接收消息回调是否可用（Token + EncodingAESKey + 企业ID 均已配置）。"""
+        return bool(
+            self.callback_token
+            and validate_callback_token(self.callback_token)
+            and self.callback_aes_key
+            and validate_callback_aes_key(self.callback_aes_key)
+            and self.corpid
+        )
 
     def missing_fields(self) -> list[str]:
         missing: list[str] = []
@@ -82,6 +105,8 @@ def _cfg_from_overrides(settings: Settings, overrides: dict[str, Any] | None) ->
         secret=(settings.notify_secret or "").strip(),
         touser=(settings.notify_touser or "@all").strip() or "@all",
         base_url=(settings.notify_base_url or "").strip().rstrip("/"),
+        callback_token=(settings.notify_callback_token or "").strip(),
+        callback_aes_key=(settings.notify_callback_aes_key or "").strip(),
         max_qr_pushes=settings.notify_max_qr_pushes,
         min_interval=settings.notify_min_interval,
     )
@@ -98,8 +123,15 @@ def _cfg_from_overrides(settings: Settings, overrides: dict[str, Any] | None) ->
         if isinstance(overrides.get("touser"), str) and overrides["touser"].strip():
             cfg.touser = overrides["touser"].strip()
         if isinstance(overrides.get("base_url"), str):
-            # 允许显式存空串：表示清掉环境变量里的默认站点地址（改用自动探测）
-            cfg.base_url = overrides["base_url"].strip().rstrip("/")
+            # 旧版本 UI 可能把 base_url 存成了空串；空串表示「未设置」，回退使用环境变量
+            # WECHATIP_NOTIFY_BASE_URL 的默认值（否则环境变量里的公网地址会被空串顶掉）。
+            stored_base = overrides["base_url"].strip().rstrip("/")
+            if stored_base:
+                cfg.base_url = stored_base
+        if isinstance(overrides.get("callback_token"), str) and overrides["callback_token"].strip():
+            cfg.callback_token = overrides["callback_token"].strip()
+        if isinstance(overrides.get("callback_aes_key"), str) and overrides["callback_aes_key"].strip():
+            cfg.callback_aes_key = overrides["callback_aes_key"].strip()
     return cfg
 
 
@@ -118,6 +150,9 @@ def public_notify_settings(cfg: NotifyConfig, *, active: bool = False, pushes: i
         "base_url": cfg.base_url,
         "has_secret": bool(cfg.secret),
         "configured": cfg.configured,
+        "has_callback_token": bool(cfg.callback_token),
+        "has_callback_aes_key": bool(cfg.callback_aes_key),
+        "callback_configured": cfg.callback_configured,
         "max_qr_pushes": cfg.max_qr_pushes,
         "min_interval": cfg.min_interval,
         "active": active,
@@ -447,8 +482,37 @@ class NotifyCoordinator:
             if value and (not re.match(r"^https?://[^\s/]+", value) or len(value) > 300):
                 raise ValueError("站点地址需以 http:// 或 https:// 开头")
             new["base_url"] = value
+        callback_touched = "callback_token" in patch or "callback_aes_key" in patch
+        if "callback_token" in patch:
+            raw_token = patch["callback_token"]
+            if raw_token is not None:
+                text = str(raw_token).strip()
+                if text:  # 留空表示保持原有值不变（与 Secret 相同）
+                    if not validate_callback_token(text):
+                        raise ValueError(
+                            "回调 Token 格式不正确：只能包含字母和数字，长度 1–64 位"
+                        )
+                    new["callback_token"] = text
+        if "callback_aes_key" in patch:
+            raw_aes = patch["callback_aes_key"]
+            if raw_aes is not None:
+                text = str(raw_aes).strip()
+                if text:  # 留空表示保持原有值不变
+                    if not validate_callback_aes_key(text):
+                        raise ValueError(
+                            "EncodingAESKey 格式不正确：必须为 43 位 Base64 字符（A–Z、a–z、0–9、+、/）"
+                        )
+                    new["callback_aes_key"] = text
 
         candidate = _cfg_from_overrides(self.settings, new)
+        if callback_touched and (candidate.callback_token or candidate.callback_aes_key):
+            if not (
+                validate_callback_token(candidate.callback_token)
+                and validate_callback_aes_key(candidate.callback_aes_key)
+            ):
+                raise ValueError(
+                    "请同时填写回调 Token 与 EncodingAESKey（两者都填写后才会启用回调）"
+                )
         if candidate.enabled and not candidate.configured:
             raise ValueError(
                 "启用企业微信通知前请先填写：" + "、".join(candidate.missing_fields())
@@ -464,7 +528,9 @@ class NotifyCoordinator:
         self.db.add_event(
             "info",
             "system",
-            "企业微信通知设置已更新" + ("（已启用）" if candidate.enabled else "（未启用）"),
+            "企业微信通知设置已更新"
+            + ("（已启用）" if candidate.enabled else "（未启用）")
+            + ("，回调已配置" if candidate.callback_configured else ""),
             ts=self.now(),
         )
         if candidate.enabled and candidate.configured:
@@ -554,8 +620,14 @@ class NotifyCoordinator:
 
     # ---------- 通知内容 ----------
     def _captcha_text(self) -> str:
+        link = self.login_link()
+        if self.config().callback_configured:
+            return (
+                "已扫码，如提示需要短信验证码，请直接回复本消息输入验证码（如 123456），"
+                f"也可打开 {link} 输入。"
+            )
         return (
-            f"已扫码，如提示需要短信验证码，请打开 {self.login_link()} 输入验证码完成登录"
+            f"已扫码，如提示需要短信验证码，请打开 {link} 输入验证码完成登录"
             "（短信验证码需在网页上输入）。"
         )
 

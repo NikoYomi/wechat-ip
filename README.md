@@ -7,11 +7,11 @@
 
 把家里动态公网 IP 自动写进企业微信自建应用的「企业可信 IP」白名单。
 
-**扫码登录一次，后台自动保活 Cookie；公网 IP 变化时，自动把新 IP 合并进所有已配置应用，并确认保存成功。登录失效时还能把登录二维码直接推送到你的企业微信里，扫码即可重新登录。**
+**扫码登录一次，后台自动保活 Cookie；公网 IP 变化时，自动把新 IP 合并进所有已配置应用，并确认保存成功。登录失效时还能把登录二维码直接推送到你的企业微信里，扫码即可重新登录；配置回调后，短信验证码也可以直接在企业微信里回复。**
 
 > 替代 MoviePilot 插件 DynamicWeChat：不再需要反复人工扫码，登录失效会在页面上显著提示（并可通过企业微信应用消息推送二维码）；所有静态资源本地化，单容器部署；支持版本检查与 GitHub Actions 自动构建 GHCR 镜像。
 
-当前版本：**v0.1.3**（版本号单一来源为 `pyproject.toml`，见「版本检查与更新」）。
+当前版本：**v0.1.4**（版本号单一来源为 `pyproject.toml`，见「版本检查与更新」）。
 
 <p align="center">
   <img src="测试/screenshots/01-dashboard-dark.png" alt="总览（暗色）" width="49%" />
@@ -37,11 +37,232 @@
 - **弱性能设备适配**：页面就绪判定结合 URL（`/wework_admin/frame` 且非 loginpage）+ 关键选择器/正文文字轮询（一出现即继续），页面等待默认 45 秒（`WECHATIP_PAGE_TIMEOUT`）且超时自动重试一次（同 URL 用 `reload` 真正重新加载）；失败消息附带诊断（URL 的 host+path#hash（去掉 query）、页面标题、正文前 80 字，不含 Cookie/Token）；保活校验超时按「未完成」处理，不误判登录失效、不误触发通知；保存后弹窗等待同时监听错误提示，出错立即返回原因。
 - **手动操作**：「立即检测 IP」「立即更新可信 IP」「刷新二维码」；「退出企业微信登录」清除服务端保存的企业微信托管会话；「退出登录」（网页鉴权）退出当前网页登录；手动与定时任务互斥，冲突返回 409，不会并发打架。
 - **企业微信登录失效通知**：配置企业微信自建应用的 corpid / AgentId / Secret / 接收人后，一旦检测到未登录或 Cookie 失效，自动启动扫码登录流程，把该次登录二维码（图片消息）和文字提示（带 `?login=1` 网页链接）**直接推送到企业微信**；二维码过期自动重新生成并再次推送（默认最多连续 5 次、最小间隔 30 秒，可配）；扫码后需要短信验证码会推送提醒；登录成功会推送「已恢复保活」。Secret 只写不读，任何接口/页面都不回显。详见[企业微信登录失效通知](#企业微信登录失效通知)。
+- **企业微信回调与短信验证码交互（v0.1.4 起）**：在「设置 → 企业微信通知」里配置回调 Token / EncodingAESKey（页面会直接给出回调地址 `{站点地址}/api/wecom/callback` 与一键复制）后，登录过程需要短信验证码时，直接在企业微信里回复 6 位验证码（如 `123456` / `123456?` / `123456？`）即可完成登录，无需打开网页。回调端点 `/api/wecom/callback` 免网页登录，靠企业微信签名（SHA1）+ AES-256-CBC 加解密校验身份；只处理配置接收人的文本消息、按 `MsgId` 去重、仅在登录状态机等待验证码时提交，其它消息只提示或忽略；验证码/Token/EncodingAESKey 不落日志与事件，回调响应始终快速 200（验证码提交与回复放后台任务）。详见[企业微信回调与短信验证码交互](#企业微信回调与短信验证码交互)。
 - **版本检查 / 检查更新**：总览等页面在有新版本时显示「发现新版本 vX」提示（当前版本 → 最新版本、发布时间、Release 说明、前往 GitHub 查看），支持「忽略此版本」（localStorage）与「本次不再提醒」（sessionStorage）；「设置 → 关于与版本」可显示当前版本并手动检查更新。检查失败不打扰正常使用。**仓库为 Private 时**：可用 `WECHATIP_GITHUB_TOKEN` 读取 GitHub Release；未配置 token 且匿名 GitHub API 返回 404 时，自动回退到公开的 GHCR 镜像标签列表（`ghcr.io/v2/<repo>/tags/list`）判定最新版本（无 Release 说明/发布时间）。详见[版本检查与更新](#版本检查与更新)。
 - **事件日志**：记录登录、IP 检测、可信 IP 更新、企业微信通知、系统设置等事件（保留最近 500 条），前端可按级别筛选。
 - **登录鉴权（v0.1.3 起）**：未登录访问任何页面都会显示中文登录页（暗/亮主题、移动端可用，回车提交、错误有明确提示、登录后回到原来想访问的页面）；登录后侧边栏/设置页可「退出登录」，会话过期或被踢时任意 API 401 会自动回到登录页。用户名由环境变量 `WECHATIP_USERNAME` 指定（默认 `admin`，页面不可修改）；默认密码 `admin123456` 开箱即用，可在「设置 → 账号与安全」修改（需当前密码，新密码 ≥ 8 位；**改密码后当前会话保持、其它已登录会话全部失效**）；密码只存 PBKDF2-HMAC-SHA256 加盐哈希；登录失败按 IP/账号限流防爆破。详见[登录与访问控制](#登录与访问控制)。
 - **精致前端**：深色（默认）/亮色双主题、响应式（手机 / 平板 / 桌面）、键盘可达、可见焦点环、`prefers-reduced-motion` 降级、无任何外部 CDN（图标内联 SVG，拉丁字体本地打包，中文走系统字体栈）。
 - **轻量部署**：单个 Docker 容器，后端 FastAPI + SQLite（标准库 sqlite3）+ 单个复用的无头 Chromium（仅 `chromium-headless-shell`），前端构建为 400KB 左右的静态资源由后端托管；GitHub Actions 自动构建并推送 GHCR 镜像（`ghcr.io/nikoyomi/wechat-ip`），NAS 上 `docker compose pull && docker compose up -d` 即可升级。
+
+---
+
+## 新用户部署与使用指南
+
+第一次使用？按下面 6 步走即可（更细的原理与参数见后面的专节）。文中 `<...>` 都是需要你替换的占位符（`<your-domain>` 是你的域名，`<wechatip-host>` 是运行 WeChatIP 的机器地址，`example.com` 仅作示例）。
+
+### 1. 启动服务（Docker Compose）
+
+环境要求：能运行 Docker 与 Docker Compose v2 的 Linux 服务器 / NAS / 小主机（amd64）。
+
+```bash
+# 方式一：克隆仓库（只需要 docker-compose.yml；镜像会从 GHCR 拉取）
+git clone https://github.com/NikoYomi/wechat-ip.git
+cd wechat-ip
+docker compose pull
+docker compose up -d
+
+# 方式二：只下载 docker-compose.yml（或从 GitHub Releases 下载源码包后解压）
+# 然后同样执行 docker compose pull && docker compose up -d
+```
+
+- 默认镜像：`ghcr.io/nikoyomi/wechat-ip:latest`；拉取慢或访问不了 GHCR 时，可改用镜像源并设置 `WECHATIP_IMAGE`（见[常见问题](#常见问题)），或本地构建：`docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`（需要访问 npm / PyPI / Playwright CDN）。
+- 数据持久化：`./data:/app/data`（SQLite 数据库、登录会话 `session.json` 都在这里，升级/重启不丢）。
+- 首次启动后访问：**`http://<你的服务器或 NAS 地址>:8723`**（端口映射可改 `docker-compose.yml` 的 `ports` 左侧）。
+- 首次登录：默认用户名 **`admin`**、默认密码 **`admin123456`**。
+  - 用户名只能通过环境变量 `WECHATIP_USERNAME` 修改（页面/设置里只读）；
+  - 初始密码可在 `docker-compose.yml` 或同目录 `.env` 用 `WECHATIP_PASSWORD` 覆盖（≥ 8 位，仅在首次初始化时生效）；
+  - **首次登录后请立刻到「设置 → 账号与安全」修改默认密码**（会退出其它已登录会话）。
+- 网页管理面板只应在内网 / Tailscale / VPN 中访问，**不要直接把 8723 映射到公网**（需要公网回调时见第 4 步的两种受限反代方案）。
+
+### 2. 准备企业微信自建应用
+
+1. 在企业微信管理后台 →「应用管理」创建（或选择已有的）**自建应用**，记下三项：
+   - **企业ID（corpid）**：「我的企业 → 企业信息」页面底部；
+   - **AgentId**：应用详情页；
+   - **Secret**：应用详情页（只显示给管理员，注意保密）。
+2. **企业可信 IP**：应用详情 →「企业可信IP」里添加**运行 WeChatIP 的机器的出口公网 IP**（否则发送通知/回复会报 errcode `60020`）。如果家里是动态公网 IP：先手动把当前 IP 加进去以便完成首次登录，然后在 WeChatIP「应用管理」里添加这个应用（粘贴应用管理页地址 `https://work.weixin.qq.com/wework_admin/frame#apps/modApiApp/<AgentId>` 或直接填 `<AgentId>`），之后 IP 变化时 WeChatIP 会自动把新 IP 合并进可信 IP 列表。
+3. **通知接收人（touser）**：填你自己在企业微信里的成员账号（通讯录里的账号/UserID），多个成员用 `|` 分隔，或填 `@all`（应用可见范围内全部成员）。建议填自己的账号——它同时决定「谁可以回复验证码」。
+4. **登录一次**：打开 WeChatIP「总览」→「扫码登录」，用企业微信 App 扫描弹窗里的二维码并在手机上确认（若提示短信验证码，在弹窗里输入）。登录成功后会话由服务端自动保存和保活。
+
+### 3. 配置登录失效通知（可选，推荐）
+
+打开 WeChatIP「设置 → 企业微信通知」：
+
+1. 填「企业ID（corpid）」「应用 AgentId」「应用 Secret」「接收人（touser）」；
+2. 可选填「站点地址」：内网使用可填 `http://<内网地址>:8723`，有反向代理可填 `https://<your-domain>`；留空则自动取你打开页面时的访问地址（也可用环境变量 `WECHATIP_NOTIFY_BASE_URL` 提供默认值）；
+3. 打开「启用企业微信通知」→「保存设置」→ 点「发送测试消息」，确认手机企业微信收到测试文本（报 `60020` 就把服务器出口公网 IP 加进该应用的「企业可信IP」；`40013/40001` 检查 corpid/Secret；`40056` 检查 AgentId）。
+
+之后登录失效 / Cookie 过期时，会自动把登录二维码（图片 + 文字卡片）推送到企业微信，扫码即可重新登录；二维码过期会按上限自动重发。Secret 只写不读，接口/页面/日志都不回显，留空表示保持原值。详见[企业微信登录失效通知](#企业微信登录失效通知)。
+
+### 4. 配置回调：在企业微信里直接回复短信验证码（可选）
+
+**不配置也能用**：登录遇到短信验证码时，在网页弹窗里输入即可（通知消息里也会带网页链接）。
+
+**想在企业微信里直接回复验证码**（类似 MoviePilot 的体验），需要让企业微信服务器能从公网以 HTTPS 访问 WeChatIP 的固定回调路径：
+`https://<你的公网地址>/api/wecom/callback`
+
+**企业微信后台设置**：自建应用 →「接收消息」→「设置 API 接收」：
+
+| 字段 | 填写 |
+|---|---|
+| URL | `https://<你的公网地址>/api/wecom/callback`（必须公网 HTTPS 可达） |
+| Token | 自己设定一个字母数字串（1–64 位） |
+| EncodingAESKey | 点「随机生成」（固定 43 位 Base64 字符） |
+| 消息加解密方式 | **安全模式** |
+
+**WeChatIP 设置**：在「设置 → 企业微信通知 → 短信验证码回调（可选）」填**同样的** Token 与 EncodingAESKey 并保存（页面里的「回调地址」就是当前应填的 URL，可一键复制）；也可启动时用环境变量 `WECHATIP_NOTIFY_CALLBACK_TOKEN` / `WECHATIP_NOTIFY_CALLBACK_AES_KEY` 提供默认值（页面保存值优先）。保存后设置页状态显示「**回调已配置**」，再回企业微信后台点保存，企业微信会发 GET 验证请求，通过即成功。
+
+**使用方式**：扫码后需要短信验证码时，会收到通知「已扫码，如提示需要短信验证码，请直接回复本消息输入验证码（如 123456）…」；直接回复 `123456`（或 `123456?` / `123456？`）即可。系统会先回「已收到验证码，正在完成登录…」，成功后沿用通知推送「重新登录成功」；回错会提示「验证码不正确或已过期，请重新输入验证码后再试。」。仅处理文本消息、只接受通知接收人列表里的成员（或 `@all`）、只在登录正等待验证码时生效，其它消息只会收到提示或被忽略。详见[企业微信回调与短信验证码交互](#企业微信回调与短信验证码交互)。
+
+> **重要**：公网只需暴露 `/api/wecom/callback` 这一条路径，**不要**把整个管理面板（8723 端口）暴露到公网。下面给出两种部署方案。
+
+#### 方案 A：有公网 IP 的服务器 / NAS（反向代理 + HTTPS）
+
+在公网入口用 Nginx（或 Caddy / 群晖反向代理等）提供 HTTPS（TLS 1.2+，证书可用 Let's Encrypt 等），并且**只反代 `/api/wecom/callback` 这一个精确路径**到 WeChatIP 的 8723 端口，其它路径一律 404：
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name <your-domain>;
+
+    ssl_certificate     /etc/letsencrypt/live/<your-domain>/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/<your-domain>/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    # 只公开企业微信回调这一条路径（GET 验证 + POST 消息）
+    location = /api/wecom/callback {
+        proxy_pass http://<wechatip-host>:8723;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+    # 其它路径（含管理面板）一律不对外
+    location / {
+        return 404;
+    }
+}
+```
+
+Caddy 等价配置（自动申请 HTTPS 证书）：
+
+```caddyfile
+<your-domain> {
+    handle /api/wecom/callback {
+        reverse_proxy <wechatip-host>:8723
+    }
+    handle {
+        respond 404
+    }
+}
+```
+
+- 管理面板继续只在内网 / Tailscale / VPN 访问（例如 `http://<内网地址>:8723`）。
+- 反向代理不要把 POST body 缓存或改写；`/api/wecom/callback` 的查询串（`msg_signature`/`timestamp`/`nonce`）与请求体必须原样转发。
+- 在 WeChatIP 设置页把「站点地址」填成 `https://<your-domain>`，页面显示的回调地址就会正好是 `https://<your-domain>/api/wecom/callback`。
+
+#### 方案 B：家里 NAS 没有公网 IP（Cloudflare Tunnel 或 frp 内网穿透）
+
+**B1. Cloudflare Tunnel（cloudflared）**：域名 DNS 托管在 Cloudflare，在本机/NAS 运行 `cloudflared` 创建 tunnel，Public Hostname 只把回调路径指向 `http://<内网地址>:8723`：
+
+- Zero Trust 控制台 → Networks → Tunnels → 你的 tunnel → Public Hostname 添加一条：Subdomain 例如 `wechatip-cb`（对应 `wechatip-cb.<your-domain>`），**Path 填 `/api/wecom/callback`**（只匹配这一条路径；若控制台不接受前导斜杠则按提示去掉），Service 选 HTTP → `127.0.0.1:8723`（或 NAS 内网地址）。
+- 回调 URL 即 `https://wechatip-cb.<your-domain>/api/wecom/callback`（或自定义域名 `https://<your-domain>/api/wecom/callback`）。若用 `config.yml` 管理 ingress，可写成：
+
+```yaml
+tunnel: <your-tunnel-id>
+credentials-file: /etc/cloudflared/<your-tunnel-id>.json
+ingress:
+  - hostname: <your-domain>
+    path: ^/api/wecom/callback$
+    service: http://127.0.0.1:8723
+  - service: http_status:404
+```
+
+- 不要为管理面板（`/`、`/api/status` 等）建任何公网 hostname/path。
+
+**B2. frp（frpc + 公网云服务器上的 frps）**：NAS 上的 `frpc` 把本机 8723 映射到有公网 IP 的云服务器，由云服务器上的 Nginx 再只反代 `/api/wecom/callback` 并配 HTTPS：
+
+```toml
+# NAS 上的 frpc.toml（示例，地址/端口/认证按你的云服务器实际情况修改）
+serverAddr = "<your-frp-server>"
+serverPort = 7000
+auth.method = "token"
+auth.token = "<frp-auth-token>"
+
+[[proxies]]
+name = "wechatip-callback"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8723
+remotePort = 18723
+```
+
+```ini
+# 云服务器上的 frps.toml（只让映射端口监听在 127.0.0.1，不直接暴露公网）
+bindPort = 7000
+proxyBindAddr = "127.0.0.1"
+auth.method = "token"
+auth.token = "<frp-auth-token>"
+```
+
+```nginx
+# 云服务器上的 Nginx（只暴露回调路径，转发到本机 frp 映射端口）
+server {
+    listen 443 ssl;
+    server_name <your-domain>;
+    ssl_certificate     /etc/letsencrypt/live/<your-domain>/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/<your-domain>/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    location = /api/wecom/callback {
+        proxy_pass http://127.0.0.1:18723;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+    location / { return 404; }
+}
+```
+
+- frps 的 `remotePort`（如 18723）只监听 `127.0.0.1`，云服务器安全组/防火墙不要放行 18723 或 8723；公网只开放 443（以及 frps 的 7000，可限源 IP）。
+- 使用 `type = "http"` 的 frp 代理同理：只在 Nginx 层对公网开放 `/api/wecom/callback`。
+
+**验证回调链路**：配置完成后，用手机企业微信给应用随便发一条文本，应收到回复「当前无需输入短信验证码。」；能收到说明企业微信 → 公网 HTTPS → 反向代理 → WeChatIP → 企业微信 API 的整条链路已通。
+
+### 5. 升级与回滚
+
+```bash
+# 升级到最新版（数据在 ./data，不会丢会话/配置/密码哈希）
+docker compose pull && docker compose up -d
+
+# 固定到某个版本（示例 0.1.4；也可写进同目录 .env 的 WECHATIP_IMAGE）
+WECHATIP_IMAGE=ghcr.io/nikoyomi/wechat-ip:0.1.4 docker compose up -d
+
+# 回滚到旧版本
+WECHATIP_IMAGE=ghcr.io/nikoyomi/wechat-ip:0.1.3 docker compose up -d
+
+# 查看日志 / 状态
+docker compose logs -f wechatip
+docker compose ps
+```
+
+- 升级前建议备份 `./data` 目录（含登录 Cookie、通知 Secret、回调密钥、密码哈希，注意权限，不要公开分享）。
+- 回滚前同样先备份 `./data`；SQLite 表结构向下兼容，但跨版本回滚用旧镜像启动即可。
+- 页面上「检查更新」会读 GitHub Release（私有仓库回退 GHCR 标签）提示新版本；升级仍手动 `docker compose pull` 完成。发版流程见[如何发版](#如何发版ghcr-镜像--版本检查)。
+
+### 6. 安全建议（部署必读）
+
+- **改默认密码**：首次登录后立即在「设置 → 账号与安全」修改 `admin123456`；不要把默认密码暴露到公网。
+- **只暴露回调路径**：公网反向代理 / Tunnel / frp 只转发 `location = /api/wecom/callback`（GET + POST）到 8723，其它路径返回 404；**永远不要把 8723 管理面板整体映射到公网**。
+- **管理面板走内网 / VPN**：局域网、Tailscale、WireGuard 等可信网络访问；面板自带登录鉴权只是第二道防线。
+- **全程 HTTPS**：回调 URL 必须 HTTPS（TLS 1.2+）；内网面板用 HTTP 时 Cookie 不带 `Secure`，反代提供 HTTPS 时请正确传递 `X-Forwarded-Proto: https`。
+- **不要公开 `data/`**：其中 `session.json` 是企业微信登录态，`wechatip.db` 含通知 Secret、回调 Token / EncodingAESKey、密码哈希；备份文件同样按敏感数据处理。
+- **精确设置接收人**：接收人不仅是通知对象，也是允许提交验证码的白名单；填自己的企业微信账号比 `@all` 更安全。
+- **回调身份校验**：`/api/wecom/callback` 不需要网页登录，但必须通过企业微信签名（SHA1，常量时间比较）+ AES-256-CBC 加解密（receiveid 必须等于 corpid）校验；未配置回调、签名/解密/企业ID 不匹配一律 403 并记脱敏事件；XML 拒绝 `DOCTYPE`/`ENTITY` 防 XXE。Token / EncodingAESKey 只写不读，泄漏后到企业微信后台重置并在设置页更新即可。
+- **回调响应限制**：回调处理始终只做验签/解密/过滤/去重后立即返回 200，验证码提交与回复发消息在后台完成；同类失败事件 60 秒节流，避免公网扫描刷事件列表。
+- 其余细节见[安全与隐私](#安全与隐私)与[已知限制](#已知限制)。
 
 ---
 
@@ -55,7 +276,9 @@ FastAPI（uvicorn，端口 8723）
   ├── scheduler.py    后台循环：IP 检测（默认 180s）、Cookie 保活（默认 300s）；会话失效回调
   ├── login.py        扫码登录状态机：qr_pending → need_captcha ↔ … → success / expired
   ├── wecom.py        Playwright 自动化：校验会话、保活、更新并回读确认可信 IP（慢页面等待/重试/诊断）
-  ├── notify.py       企业微信应用消息：配置校验（Secret 只写不读）+ WeCom API 客户端（httpx）+ 登录失效通知协调器
+  ├── notify.py       企业微信应用消息：配置校验（Secret / 回调密钥只写不读）+ WeCom API 客户端（httpx）+ 登录失效通知协调器
+  ├── callback.py     企业微信回调服务：GET URL 验证、POST 消息解密/去重/接收人过滤、回复短信验证码（后台提交 + 文本回复）
+  ├── wecom_crypto.py 回调协议纯标准库实现：SHA1 签名（常量时间比较）、AES-256-CBC + PKCS7(32)、receiveid 校验、安全 XML 解析
   ├── version.py      版本号（pyproject / WECHATIP_VERSION）+ GitHub Releases 检查（可选 token；私有仓库 404 回退 GHCR 镜像标签；5 分钟成功缓存 / 1 分钟失败缓存）
   ├── auth.py         网页登录鉴权：PBKDF2 加盐密码哈希、随机会话 token（库存哈希）、登录失败限流
   ├── browser.py      单个 Chromium 实例懒启动、跨任务复用，任务间用独立 BrowserContext 隔离
@@ -118,7 +341,7 @@ FastAPI（uvicorn，端口 8723）
 - 初始密码处理：首次启动（没有任何密码记录）时把初始密码（`WECHATIP_PASSWORD` 或默认 `admin123456`）哈希后落库；此后修改密码写入新哈希，**不会回退默认密码**，重启/升级不丢（在 `./data/wechatip.db`）。
 - 会话：登录成功生成 256 位随机 token（`secrets.token_urlsafe(32)`）写入 Cookie **`wechatip_session`**：`HttpOnly`、`SameSite=Lax`、`Path=/`、`Max-Age=604800`（默认 7 天，`WECHATIP_SESSION_TTL` 秒可调，300–7776000）；**HTTP 内网部署不强制 `Secure`**（否则 http 下无法登录），检测到 HTTPS（直连或 `X-Forwarded-Proto: https`）时自动加 `Secure`。服务端 `auth_sessions` 表只保存 token 的 **SHA-256 哈希**、用户名、创建/过期时间；过期会话自动清理。
 - 登出/改密：登出删除当前 token 记录并清除 Cookie；改密码保留当前会话的 token、删除其它所有会话记录（其它浏览器/设备立即 401）；重放旧 token 无效。
-- 保护范围：除 `/api/health`（Docker 健康检查，无鉴权 200）、`/api/auth/*`（`me`/`login`/`logout`/`password`）以及登录页所需的静态前端资源外，**所有 `/api/*` 都要求登录**，未登录返回 `401 {"detail":"未登录或登录已过期，请重新登录"}`（含 `/api/version`、`/docs` 等）；`/api/auth/password` 与 `/api/auth/logout` 在路由内校验会话。任意页面路径返回的都是同一个 SPA，由前端守卫在未登录时显示登录页（保留地址 hash，登录后回到原来想访问的页面；通知链接 `/?login=1` 在登录后自动打开企业微信扫码弹窗）。
+- 保护范围：除 `/api/health`（Docker 健康检查，无鉴权 200）、`/api/auth/*`（`me`/`login`/`logout`/`password`）、`/api/wecom/callback`（企业微信服务器回调，改用回调签名 + 加解密校验身份，见[企业微信回调与短信验证码交互](#企业微信回调与短信验证码交互)）以及登录页所需的静态前端资源外，**所有 `/api/*` 都要求登录**，未登录返回 `401 {"detail":"未登录或登录已过期，请重新登录"}`（含 `/api/version`、`/docs` 等）；`/api/auth/password` 与 `/api/auth/logout` 在路由内校验会话。任意页面路径返回的都是同一个 SPA，由前端守卫在未登录时显示登录页（保留地址 hash，登录后回到原来想访问的页面；通知链接 `/?login=1` 在登录后自动打开企业微信扫码弹窗）。
 - 防爆破：`/api/auth/login` 按**客户端 IP**（优先 `X-Forwarded-For` 首项）与**账号**分别计数；连续失败默认 **5 次**后锁定 **300 秒**（`WECHATIP_AUTH_MAX_FAILS` / `WECHATIP_AUTH_LOCK_SECONDS` 可调），锁定期间即使密码正确也返回 `429 {"detail":"登录失败次数过多，请在 N 分钟后重试"}` 并带 `Retry-After` 头；登录成功清零。计数保存在进程内存（重启清零）；失败/成功/登出/改密都会记入事件日志（不含密码/token）。
 - 登录接口：`POST /api/auth/login {"username","password"}` → 成功 `200 {"ok":true,"username","expires_at"}` + `Set-Cookie`（token 只在 Cookie 里，不在响应体）；失败 `401 用户名或密码错误` / `429`；`GET /api/auth/me` → `{"authenticated","username","expires_at"}`（未登录也返回 200）；`POST /api/auth/logout` → 清除会话与 Cookie；`POST /api/auth/password {"current_password","new_password","confirm_password?"}` → `200 {"ok":true,"message","revoked_sessions"}` 或 `400` 中文原因（当前密码不正确 / 新密码长度至少 8 位 / 两次输入的新密码不一致 / 新密码不能与当前密码相同）。
 - 前端：登录页与现有设计语言一致（暗色默认/亮色切换、品牌标识、用户名/密码、显示密码、错误提示、加载态、回车提交、移动端自适应）；侧边栏底部显示当前用户名与「退出」；设置页「账号与安全」展示只读用户名、退出当前登录、修改密码表单（客户端同步校验，后端再校验）；任意 API 返回 401 时自动回到登录页并提示「登录已过期，请重新登录」。
@@ -132,9 +355,10 @@ FastAPI（uvicorn，端口 8723）
 ### 配置步骤
 
 1. 在企业微信管理后台进入你的自建应用，拿到 **企业ID（corpid）**、**应用 AgentId**、**应用 Secret**，以及接收人的成员账号（或填 `@all`）。
-2. 打开 WeChatIP 的「设置 → 企业微信通知」，填写上述字段、可选填站点地址（例如 `http://192.0.2.10:8723`，用于消息里的链接），打开「启用企业微信通知」并保存。
+2. 打开 WeChatIP 的「设置 → 企业微信通知」，填写上述字段、可选填站点地址（例如 `http://<你的内网地址>:8723` 或反向代理后的 `https://<your-domain>`，用于消息里的链接与回调地址展示），打开「启用企业微信通知」并保存。
 3. 点「发送测试消息」，确认手机企业微信收到测试文本。
-4. （可选）用环境变量 `WECHATIP_NOTIFY_*` 作为默认值，页面里保存的值优先；Secret 在页面里**只写不读**——保存后接口/页面/事件日志都不会再出现明文，输入框留空表示保持原 Secret 不变。
+4. （可选）用环境变量 `WECHATIP_NOTIFY_*` 作为默认值，页面里保存的值优先；Secret 在页面里**只写不读**——保存后接口/页面/事件日志都不会再出现明文，输入框留空表示保持原 Secret 不变。站点地址在页面/旧数据里为空串时会回退使用环境变量 `WECHATIP_NOTIFY_BASE_URL`。
+5. 想在登录需要短信验证码时**直接在企业微信里回复验证码**？继续看下一节[企业微信回调与短信验证码交互](#企业微信回调与短信验证码交互)。
 
 ### 触发与推送行为
 
@@ -142,7 +366,7 @@ FastAPI（uvicorn，端口 8723）
 |---|---|
 | 保活发现 Cookie 失效 / 更新可信 IP 时被重定向登录页 / 更新时本地没有会话 / 启动时没有有效会话 | 自动启动扫码登录流程（与网页端**共用同一个 LoginManager 状态机**），推送一条 **textcard**（标题「WeChatIP 登录已失效」，附 `{站点地址}/?login=1` 链接）+ 一条 **image**（登录页 iframe 里 `img.qrcode_login_img` 的原始 PNG，经 `media/upload` 上传后以 image 消息发送） |
 | 二维码过期（约 115 秒）仍未登录 | 自动重新生成二维码并再次推送；默认一次失效事件最多连续推送 **5 次**（`WECHATIP_NOTIFY_MAX_PUSHES`）、两次推送最小间隔 **30 秒**（`WECHATIP_NOTIFY_MIN_INTERVAL`）。达到上限后写一条事件提醒并停止，直到登录成功/重新保存通知配置/重启服务 |
-| 扫码后进入「需要短信验证码」 | 推送一条文本：「已扫码，如提示需要短信验证码，请打开 {站点地址}/?login=1 输入验证码完成登录（短信验证码需在网页上输入）」——**同一轮扫码只推一次** |
+| 扫码后进入「需要短信验证码」 | 推送一条文本（同一轮扫码只推一次）：已配置回调时为「已扫码，如提示需要短信验证码，请直接回复本消息输入验证码（如 123456），也可打开 {站点地址}/?login=1 输入。」；未配置回调时为「已扫码，如提示需要短信验证码，请打开 {站点地址}/?login=1 输入验证码完成登录（短信验证码需在网页上输入）。」 |
 | 登录成功（通知流程进行中） | 推送「WeChatIP 重新登录成功，Cookie 已恢复保活，可信 IP 将自动同步。」 |
 | 用户主动「退出登录」 | **不会**自动触发登录二维码推送（静默直到下次登录成功，或重新保存通知设置）；保活/更新在退出后也不会触发 |
 | 同一状态/同一二维码 | 只推送一次（按二维码 `expires_at` 去重；通知流程进行中重复的失效事件不会重开一轮） |
@@ -152,8 +376,57 @@ FastAPI（uvicorn，端口 8723）
 - **网页端共享**：通知流程生成的二维码/验证码状态就是网页登录弹窗的状态——此时打开页面（或点消息里的 `?login=1` 链接自动弹出登录弹窗）会**复用正在进行的二维码或验证码面板**，不会重新生成；在网页上输入短信验证码即可完成登录，随后会收到成功通知。用户手动关闭该弹窗等价于取消本轮登录流程，通知也随之停止。
 - **站点地址**：优先用配置的站点地址；留空时自动取最近一次访问本页面的 `Host`（反向代理场景会尊重 `X-Forwarded-Host`/`X-Forwarded-Proto`），都拿不到时退回 `http://localhost:8723`。消息链接为 `{站点地址}/?login=1`。
 - **API 直连**：`GET /cgi-bin/gettoken`（缓存 access_token，过期前 60 秒刷新；40014/42001 失效时自动刷新并重试一次）→ `POST /cgi-bin/media/upload?type=image` → `POST /cgi-bin/message/send`（text / textcard / image）；API 基址默认 `https://qyapi.weixin.qq.com`，可用 `WECHATIP_WECOM_API_ORIGIN` 覆盖（测试指向本地 mock）。所有异常转成中文信息，**不包含 corpsecret / access_token / 含查询串的 URL**；`httpx` 的 INFO 访问日志已压到 WARNING，避免 Secret 出现在容器日志里。
-- **通知通道状态**：总览「登录会话」卡片内显示「企业微信通知」状态（未配置 / 已关闭 / 已启用 / 正在推送登录二维码（n/max））；设置页显示更详细的配置状态与测试结果。
-- **限制**：短信验证码仍然必须回到网页输入（企业微信应用消息无法完成网页内二次验证），所以通知里会在需要验证码时给出网页链接；出于企业微信 API 限制，服务器调用 `qyapi.weixin.qq.com` 的公网 IP 需在该应用的「企业可信IP」里（否则报 errcode 60020 —— 本项目管理的正是这个列表，但首次配置时可能仍需先在后台手动添加 NAS 公网 IP）。
+- **通知通道状态**：总览「登录会话」卡片内显示「企业微信通知」状态（未配置 / 已关闭 / 已启用 / 正在推送登录二维码（n/max）），配置回调后还会多一枚「回调已配置」小标；设置页显示更详细的配置状态（含「回调已配置 / 回调未配置」）与测试结果。
+- **限制**：未配置回调时，短信验证码仍然必须回到网页输入（通知里会给出网页链接）；配置回调后可直接在企业微信里回复验证码（见下一节）。出于企业微信 API 限制，服务器调用 `qyapi.weixin.qq.com` 的公网 IP 需在该应用的「企业可信IP」里（否则报 errcode 60020 —— 本项目管理的正是这个列表，但首次配置时可能仍需先在后台手动添加 NAS 公网 IP）。
+
+---
+
+## 企业微信回调与短信验证码交互
+
+> v0.1.4 起：配置企业微信自建应用「接收消息」回调后，登录过程中需要短信验证码时可以直接在企业微信里回复验证码（如 `123456`、`123456?`、`123456？`），无需打开网页。路由固定为 **`/api/wecom/callback`**（GET 验证 + POST 接收消息）。
+
+### 配置步骤
+
+1. 先按上一节把企业微信通知配置好（corpid / AgentId / Secret / 接收人，能收到测试消息；回复消息同样走 `message/send`，需要「企业可信IP」里有 NAS 公网 IP）。
+2. 打开 WeChatIP「设置 → 企业微信通知 → 短信验证码回调（可选）」，记下页面显示的**回调地址**：`{站点地址}/api/wecom/callback`。站点地址填了就用它，留空则用当前访问地址（反向代理后通常就是你的公网地址，例如 `https://<你的域名>/api/wecom/callback`）。旁边的「复制回调地址」可一键复制。
+3. 在企业微信管理后台进入对应自建应用 →「接收消息」→「设置 API 接收」：**URL** 填上面的回调地址；**Token** 自己填一个英文数字串；**EncodingAESKey** 点随机生成（固定 43 位）；消息加解密方式选**安全模式**。
+4. 回到 WeChatIP 设置页，把同样的 Token 与 EncodingAESKey 填到「回调 Token」「回调 EncodingAESKey」并保存——保存后状态显示「**回调已配置**」。之后在企业微信后台点保存时，企业微信会发 GET 验证请求，WeChatIP 验签并解密后原样返回 echostr 即配置成功。（顺序也可以反过来：先填好 WeChatIP 保存，再到企业微信后台点保存验证。）
+5. 也可以用环境变量 `WECHATIP_NOTIFY_CALLBACK_TOKEN` / `WECHATIP_NOTIFY_CALLBACK_AES_KEY` 作为默认值（页面保存的值优先，同 Secret 语义：留空表示保持已有值/未设置，**只写不读**）；`WECHATIP_NOTIFY_BASE_URL` 提供默认站点地址（页面/旧数据里存的空 `base_url` 会回退到这个环境变量，不会被空串顶掉）。
+6. 验证：手机企业微信里给应用随便发一条文本，应收到回复「当前无需输入短信验证码。」（登录流程没在等验证码时的统一提示）。
+
+### 回调端点 `/api/wecom/callback`
+
+- **免网页登录**：该路径在鉴权白名单里（不要求 `wechatip_session` Cookie），身份校验完全依赖企业微信回调签名与 AES 加解密；除 `/api/health`、`/api/auth/*` 与静态资源外，其它 `/api/*` 仍要求登录。
+- **GET（URL 验证）**：参数 `msg_signature`、`timestamp`、`nonce`、`echostr`。校验 `sha1("".join(sorted([token, timestamp, nonce, echostr])))`（常量时间比较）后，按企业微信协议解密 echostr（详见下方「加解密实现」），校验 receiveid 必须等于配置的 corpid，成功返回明文 echostr（`text/plain` 200）；缺参数返回 400，未配置回调 / 签名错误 / 解密失败 / ReceiveID 不匹配返回 403（响应体只有 `bad request` / `forbidden`，不泄露细节）。
+- **POST（接收消息）**：query 带 `msg_signature`、`timestamp`、`nonce`，body 为 `<xml><ToUserName>…</ToUserName><Encrypt>…</Encrypt><AgentID>…</AgentID></xml>`；从 `<Encrypt>` 取密文 → 验签 → 解密 → 校验 receiveid → 解析明文消息 XML。按 `MsgId` 去重（10 分钟窗口、最多记录 500 条；企业微信 5 秒内没收到 200 会用同一 `MsgId` 重试，重复只处理一次）。
+- **加解密实现**：AES-256-CBC，key = `Base64Decode(EncodingAESKey + "=")`，iv = key[:16]，PKCS7 按 **32 字节**块填充；明文结构为 `random(16) + msg_len(4 字节大端) + msg(UTF-8) + receiveid(UTF-8)`，receiveid 必须等于通知配置的企业ID（corpid）。为保持镜像轻量（不引入原生加密依赖），AES-256 用纯标准库实现（GF(2^8) 生成 S 盒），已用 FIPS-197 Appendix C.3、NIST SP 800-38A F.2.5 已知答案向量以及企业微信官方示例（GET echostr 与 POST 加密消息）做单元测试。
+- **XML 安全**：标准库 `xml.etree.ElementTree` 解析，并显式拒绝含 `DOCTYPE` / `ENTITY` 声明的请求（防 XXE 与实体扩展），限制 XML 大小（1MB）。
+- **快速响应**：回调 POST 只做验签/解密/过滤/去重，立即返回 200（`success`）；验证码提交（可能等待页面跳转数秒）和回复消息发送都在后台任务里执行，不占用企业微信 5 秒超时。回复用已有 `WeComNotifier` 的 `message/send` 文本消息发给 `FromUserName`；发送失败只记一条脱敏事件，不影响回调返回 200。
+- **错误事件**：签名/解密/ReceiveID 失败、未配置回调、未授权发送者、AgentID 不一致等都会记入事件日志（同类失败 60 秒节流，避免公网扫描刷爆事件列表）；事件里不包含 Token、EncodingAESKey、密文、验证码或明文验证码。
+
+### 支持的消息与行为
+
+| 收到的情况 | 行为 |
+|---|---|
+| GET URL 验证（签名/解密/ReceiveID 均正确） | 返回明文 echostr（200 text/plain），记一条「企业微信回调 URL 验证成功」事件（30 秒节流） |
+| GET/POST 签名错误、解密失败、ReceiveID 不匹配、未配置回调 | 403（XML 非法/缺参数为 400），记脱敏事件，不回复 |
+| 非文本消息（event / image / voice 等） | 200 忽略，不回复 |
+| 消息里的 `AgentID` 与配置的应用 AgentId 不一致 | 200 忽略并记事件（消息没带 `AgentID` 时跳过这项检查） |
+| 发送者 `FromUserName` 不在接收人列表 | 接收人是 `@all` 时允许任何人；否则按 `|` 拆分接收人列表（大小写不敏感），不包含则 200 忽略、不回复（记事件） |
+| 当前登录状态不是「等待短信验证码」（`idle` / `qr_pending` / `success` / `expired` / `error`） | 回复「当前无需输入短信验证码。」——**不会触发登录、不会改变登录状态** |
+| 正在等待验证码，但文本里没有 4–8 位连续数字 | 回复「未识别到验证码，请回复 4–8 位数字短信验证码（例如 123456）。」 |
+| 正在等待验证码，文本里有验证码 | 提取 `(?<!\d)\d{4,8}(?!\d)` 的连续数字（支持 `123456`、`123456?`、`123456？`、「验证码 654321 谢谢」；多个数字时优先 6 位，否则取第一个）。先回复「已收到验证码，正在完成登录…」，再在后台提交给共享的登录状态机（与网页 `/api/login/captcha` 完全相同，同一时间只提交一条）。登录成功会照常保存会话并触发 IP 检测，沿用现有通知推送「重新登录成功」；验证码错误/过期（仍是 `need_captcha`）回复「验证码不正确或已过期，请重新输入验证码后再试。」（可继续回复下一条验证码）；流程已结束回复「登录流程已结束或已过期，请重新扫码后再试。」 |
+| 同一 `MsgId` 重试 | 200 直接返回，不重复提交/回复 |
+| 回复消息发送失败（如 60020 / 网络错误） | 只记脱敏事件，回调仍返回 200，验证码仍会提交 |
+
+### 限制与说明
+
+- 只有登录流程正处于「需要短信验证码」（`need_captcha`，网页弹窗显示验证码输入面板）时回复验证码才有效；已扫码但还没进入该状态时请稍等片刻再回复；其它消息只会收到提示或被忽略。
+- 只处理**文本**消息；只接受配置接收人列表中的成员（或 `@all`）；回复消息仍走 `message/send`，同样受「企业可信IP」限制（errcode 60020 时回复失败，事件日志会提示「企业微信回调回复消息发送失败」）。
+- 仅支持**安全模式**（AES）加解密；不支持明文模式/兼容模式。回调 URL 必须能被企业微信服务器从公网以 HTTPS 访问（反向代理把 `/api/wecom/callback` 原样转发到容器 8723，保留查询串和请求体）。
+- 消息去重表保存在进程内存（重启后清空，但重试一般只发生在数秒内）。
+- 回调配置与通知配置相互独立：未启用通知时，只要回调 Token/EncodingAESKey 与 corpid 配好，GET 验证与验证码提交仍可工作，但回复消息需要通知应用 Secret/AgentId/接收人完整（否则回复失败只记事件）。
+- **尚未在真实企业微信环境验证**：开发阶段只用了企业微信官方示例向量与本地 mock（见「待真实环境验证清单」），首次部署请按清单确认。
 
 ---
 
@@ -162,7 +435,7 @@ FastAPI（uvicorn，端口 8723）
 - **当前版本号**：单一来源是 `pyproject.toml` 的 `version`（读取安装后的包元数据），可用环境变量 `WECHATIP_VERSION` 覆盖（Docker 构建时由 CI 通过 `--build-arg APP_VERSION=...` 注入）。前端侧边栏底部、「设置 → 关于与版本」都会显示当前版本。
 - **后端接口**：`GET /api/version`（支持 `?force=1` 强制刷新）默认请求 `https://api.github.com/repos/NikoYomi/wechat-ip/releases/latest`（`Accept: application/vnd.github+json`，`User-Agent: wechatip/<当前版本>`），返回：
   ```json
-  {"current":"0.1.3","latest":"0.2.0","has_update":true,"release_url":"https://github.com/NikoYomi/wechat-ip/releases/tag/v0.2.0","published_at":"...","release_notes":"...","checked_at":1798295507,"error":""}
+  {"current":"0.1.4","latest":"0.2.0","has_update":true,"release_url":"https://github.com/NikoYomi/wechat-ip/releases/tag/v0.2.0","published_at":"...","release_notes":"...","checked_at":1798295507,"error":""}
   ```
   - 成功缓存 **5 分钟**，失败缓存 **1 分钟**；`force=1` 绕过缓存；
   - 语义化版本比较（忽略 `v` 前缀与 `-rc1`/`+build` 后缀，按 `x.y.z` 数字段逐位比较）；
@@ -235,7 +508,7 @@ docker compose logs -f wechatip
 1. 登录后在总览页 → 点击「扫码登录」→ 用企业微信 App 扫码并在手机上确认（若提示短信验证，在弹窗里输入短信验证码）。
 2. 进入「应用管理」，把自建应用的管理页地址（如 `https://work.weixin.qq.com/wework_admin/frame#apps/modApiApp/1000002`）或应用 ID（`1000002`）粘贴到输入框 → 「添加应用」。**可一次输入多个**（用逗号/中文逗号/分号/顿号/空格/换行分隔，如 `1000002, 1000003、1000004`），系统逐项规范化并全部添加：重复的自动跳过、无效项逐条提示原因；结果面板会列出已添加/已跳过/无效项。
 3. 回到「总览」：当前公网 IP、来源一致性、上次/下次检测、登录会话心跳一目了然；IP 变化时会在下一次检测自动更新所有已启用应用的可信 IP。也可以点「立即更新可信 IP」手动触发。
-4. （可选）在「设置 → 企业微信通知」配置通知，之后登录失效会自动把登录二维码推送到企业微信（见[企业微信登录失效通知](#企业微信登录失效通知)）。
+4. （可选）在「设置 → 企业微信通知」配置通知，之后登录失效会自动把登录二维码推送到企业微信（见[企业微信登录失效通知](#企业微信登录失效通知)）；再配置「短信验证码回调」后，登录需要短信验证码时可直接在企业微信里回复验证码（见[企业微信回调与短信验证码交互](#企业微信回调与短信验证码交互)）。
 5. 在「事件日志」查看每次登录、检测、更新结果；「设置 → 关于与版本」可查看当前版本并检查更新。
 
 停止 / 升级：
@@ -286,7 +559,9 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build  
 | `WECHATIP_NOTIFY_AGENT_ID` | `0` | 通知应用的 AgentId 默认值 |
 | `WECHATIP_NOTIFY_SECRET` | 空 | 通知应用的 Secret 默认值（页面填写后以页面为准，只写不读） |
 | `WECHATIP_NOTIFY_TOUSER` | `@all` | 接收人默认值，多个用 `\|` 分隔 |
-| `WECHATIP_NOTIFY_BASE_URL` | 空 | 通知消息里的站点地址默认值（留空自动取最近访问地址） |
+| `WECHATIP_NOTIFY_BASE_URL` | 空 | 通知消息链接与回调地址展示用的站点地址默认值（留空自动取最近访问地址；页面/旧数据里的空站点地址会回退使用此环境变量） |
+| `WECHATIP_NOTIFY_CALLBACK_TOKEN` | 空 | 企业微信「接收消息」回调 Token 默认值（字母数字 1–64 位；页面保存值优先，只写不读） |
+| `WECHATIP_NOTIFY_CALLBACK_AES_KEY` | 空 | 企业微信回调 EncodingAESKey 默认值（43 位 Base64 字符；页面保存值优先，只写不读） |
 | `WECHATIP_NOTIFY_MAX_PUSHES` | `5` | 一次失效事件最多连续推送二维码次数（1–20） |
 | `WECHATIP_NOTIFY_MIN_INTERVAL` | `30` | 两次推送二维码的最小间隔秒数（0–3600） |
 | `WECHATIP_UPDATE_URL` | 空（= `NikoYomi/wechat-ip`） | 检查更新的仓库：`owner/repo` 或完整的 `releases/latest` API 地址 |
@@ -295,7 +570,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build  
 | `WECHATIP_GHCR_REPOSITORY` | `nikoyomi/wechat-ip` | 回退查询的 GHCR 镜像仓库（`owner/name`） |
 | `WECHATIP_VERSION` | 空（= `pyproject.toml` 版本） | 覆盖当前版本号（Docker 构建时由 CI 注入 tag 版本） |
 
-页面「设置」中修改的检测/保活间隔、自动更新开关与企业微信通知配置会保存到 SQLite（`kv` 表的 `settings` / `notify_settings`），优先级高于环境变量；`WECHATIP_TRUSTED_IP_LIMIT`、`WECHATIP_NOTIFY_MAX_PUSHES` 等其余项仅由环境变量控制。通知配置里如果留空（如未填站点地址、Secret 输入框为空），分别表示自动取访问地址 / 保持原 Secret 不变。
+页面「设置」中修改的检测/保活间隔、自动更新开关与企业微信通知配置（含回调 Token/EncodingAESKey）会保存到 SQLite（`kv` 表的 `settings` / `notify_settings`），优先级高于环境变量（空值除外）；`WECHATIP_TRUSTED_IP_LIMIT`、`WECHATIP_NOTIFY_MAX_PUSHES` 等其余项仅由环境变量控制。通知配置里如果留空（如未填站点地址、Secret / 回调 Token / EncodingAESKey 输入框为空），分别表示自动取访问地址（或回退 `WECHATIP_NOTIFY_BASE_URL`）/ 保持原值（或环境变量默认值）不变；回调 Token 与 EncodingAESKey 需同时填写（或已有环境变量默认值补齐），AESKey 必须为 43 位 Base64 字符，格式错误返回 400 中文提示。`WECHATIP_NOTIFY_CALLBACK_TOKEN` / `WECHATIP_NOTIFY_CALLBACK_AES_KEY` 环境变量格式不合法时服务启动会直接报中文错误。
 
 ---
 
@@ -322,7 +597,7 @@ cd web && npm run build
 ### 测试
 
 ```bash
-# 后端测试（337 项：IP 逻辑、应用 ID 规范化、批量添加、存储、调度器、API、登录鉴权（默认账号/密码哈希/会话 Cookie/限流/改密码/持久化）、通知、版本检查（含私有仓库 GHCR 回退）、容器路径与 Compose 拆分校验、慢渲染页面等待/重试/诊断，
+# 后端测试（420 项：IP 逻辑、应用 ID 规范化、批量添加、存储、调度器、API、登录鉴权（默认账号/密码哈希/会话 Cookie/限流/改密码/持久化）、通知、企业微信回调（官方示例向量 + AES 已知答案向量/GET 验证/验证码交互/去重/权限过滤/配置校验/鉴权白名单/快速响应）、版本检查（含私有仓库 GHCR 回退）、容器路径与 Compose 拆分校验、慢渲染页面等待/重试/诊断，
 # 以及针对本地假企业微信后台 / 假企业微信消息 API / 假 GitHub API 的真实 Playwright 端到端测试）
 uv run pytest -v
 
@@ -330,10 +605,10 @@ uv run pytest -v
 WECHATIP_BROWSER_EXECUTABLE="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" uv run pytest -v
 
 # 界面冒烟测试 + 截图（启动本地演示服务，用真实浏览器走完登录页（错误提示/亮暗主题/回车提交）/改密码/退出/登录后回到原页面/401 自动回登录页/批量添加应用/更新 IP/扫码弹窗/验证码/过期刷新/移动端/
-# 通知配置与测试发送/过期告警自动推送/发现新版本提示（忽略、本次不再提醒、关于页检查更新）等全流程）
+# 通知配置与测试发送/回调地址展示与复制、回调密钥校验与保存（只写不读）/过期告警自动推送/发现新版本提示（忽略、本次不再提醒、关于页检查更新）等全流程）
 uv run python 测试/scripts/ui_smoke.py
 
-# 前端测试（30 项：格式化函数、批量输入预览、登录/改密码表单校验、更新提示的忽略/稍后提醒偏好）
+# 前端测试（39 项：格式化函数、批量输入预览、登录/改密码表单校验、回调 Token/EncodingAESKey 校验与回调地址拼接、更新提示的忽略/稍后提醒偏好）
 cd web && npm test
 
 # 类型检查
@@ -342,8 +617,8 @@ cd web && npx tsc --noEmit
 
 测试与演示相关文件全部在 `测试/` 目录：
 
-- `测试/backend/`：pytest 测试、内存替身（`fakes.py`）、本地假企业微信后台（`mock_wecom.py`，可 `python3 测试/backend/mock_wecom.py 8899` 单独启动）、本地假企业微信消息 API（`mock_wecom_api.py`，gettoken / message/send / media/upload，可注入 errcode 故障）、本地假 GitHub Releases API（`mock_github_server.py`）、本地假 GHCR API（`mock_ghcr_server.py`：匿名 token + 镜像标签 + 故障注入）；
-- `测试/web/`：Vitest 测试（格式化函数与批量输入预览、登录/改密码表单校验 `authValidation.ts`、`version.ts` 的忽略/稍后提醒逻辑）；
+- `测试/backend/`：pytest 测试（含 `test_wecom_callback.py`：回调加解密/签名/URL 验证/短信验证码交互/去重/权限过滤/配置校验/鉴权白名单）、内存替身（`fakes.py`）、本地假企业微信后台（`mock_wecom.py`，可 `python3 测试/backend/mock_wecom.py 8899` 单独启动）、本地假企业微信消息 API（`mock_wecom_api.py`，gettoken / message/send / media/upload，可注入 errcode 故障）、本地假 GitHub Releases API（`mock_github_server.py`）、本地假 GHCR API（`mock_ghcr_server.py`：匿名 token + 镜像标签 + 故障注入）；
+- `测试/web/`：Vitest 测试（格式化函数与批量输入预览、登录/改密码表单校验 `authValidation.ts`、回调表单校验与回调地址拼接 `notifyValidation.ts`、`version.ts` 的忽略/稍后提醒逻辑）；
 - `测试/scripts/`：本地演示服务（`demo_server.py`）与界面冒烟/截图脚本（`ui_smoke.py`），使用假的企业微信自动化、假 IP 检测器、假企业微信消息 API 与假 GitHub API，**不会访问真实企业微信或外网**；
 - `测试/screenshots/`：界面截图（见下方「界面截图」）。
 
@@ -356,9 +631,10 @@ cd web && npx tsc --noEmit
 - **Cookie 只保存在服务端** `data/session.json`（权限 `0600`），不进入 SQLite、不进入事件日志、不出现在任何 API 响应中；页面上只展示会话状态与时间。
 - **GitHub Token（`WECHATIP_GITHUB_TOKEN`）只来自环境变量**，不写入 SQLite、不通过任何接口返回（`/api/settings`、`/api/status` 均无此字段），只作为请求 GitHub API 的 `Authorization` 头；错误信息与事件日志不包含它。
 - **通知设置里的应用 Secret 只写不读**：保存在本地 SQLite（`data/wechatip.db` 的 `kv` 表），任何 API 响应只返回 `has_secret` 布尔值；页面输入框不回显、事件日志不记录；调用企业微信 API 失败时的错误信息不含 Secret / access_token / 含查询串的 URL；`httpx` 的 INFO 访问日志被压到 WARNING，避免 Secret 出现在容器日志。与 `session.json` 一样，`data/` 目录属于敏感数据，备份/分享前请注意。
+- **企业微信回调（v0.1.4 起）的安全**：`/api/wecom/callback` 是唯一免网页登录的 `/api` 写接口，身份改由企业微信回调签名（SHA1 + `hmac.compare_digest` 常量时间比较）与 AES-256-CBC 加解密（EncodingAESKey，receiveid 必须等于配置的 corpid）校验；错误只返回 `forbidden` / `bad request`，不回显细节；XML 解析拒绝 `DOCTYPE` / `ENTITY`（防 XXE）并限制大小；只接受配置接收人（或 `@all`）的文本消息，消息带 AgentID 时必须匹配；**回调 Token 与 EncodingAESKey 同 Secret 一样只写不读**（接口只返回 `has_callback_token` / `has_callback_aes_key` / `callback_configured` 布尔值，页面/事件/日志里不出现明文）；短信验证码明文不写日志与事件、回复消息也不回显验证码；同类失败事件 60 秒节流。
 - 事件日志与 Python 日志不记录 Cookie/Token；异常消息会截断后再展示。
 - `data/` 与测试临时产物已加入 `.gitignore`，不会被提交。
-- **内置登录鉴权**（v0.1.3 起，替代旧的“无鉴权”状态）：除 `/api/health`、`/api/auth/*` 与登录页静态资源外，所有 `/api/*` 均需登录；密码只存 PBKDF2-HMAC-SHA256 加盐哈希，会话 token 只存 SHA-256 哈希，明文密码/token 不落盘、不进日志/事件/接口响应。但它是为**内网自托管**设计的单账号方案：HTTP 部署下 Cookie 不带 Secure（仅检测到 HTTPS 或 `X-Forwarded-Proto=https` 时加 Secure），**仍不要把 8723 端口直接映射到公网**；外网访问请走 HTTPS 反向代理或 VPN，首次登录后立即修改默认密码。全部环境变量在 `docker-compose.yml` 中有注释。
+- **内置登录鉴权**（v0.1.3 起，替代旧的“无鉴权”状态）：除 `/api/health`、`/api/auth/*`、`/api/wecom/callback` 与登录页静态资源外，所有 `/api/*` 均需登录；密码只存 PBKDF2-HMAC-SHA256 加盐哈希，会话 token 只存 SHA-256 哈希，明文密码/token 不落盘、不进日志/事件/接口响应。但它是为**内网自托管**设计的单账号方案：HTTP 部署下 Cookie 不带 Secure（仅检测到 HTTPS 或 `X-Forwarded-Proto=https` 时加 Secure），**仍不要把 8723 端口直接映射到公网**；外网访问请走 HTTPS 反向代理或 VPN，首次登录后立即修改默认密码。全部环境变量在 `docker-compose.yml` 中有注释。
 - 容器内以 root 运行以便 Chromium 与挂载目录（NAS 上常见 root 属主的 `./data`）正常工作；Chromium 以 `--no-sandbox` 无头模式运行，仅访问企业微信管理后台与你配置的 IP 查询源；通知功能会访问 `qyapi.weixin.qq.com`（可配），版本检查会访问 `api.github.com`（可配/可关闭网络）。
 
 ---
@@ -371,7 +647,7 @@ cd web && npx tsc --noEmit
 2. **登录成功判定**：扫码确认后页面跳转与成功特征（`.frame_nav`、`#_hmt_click`、`.index_colLeft` 等，见 `wecom.py` 的 `LOGIN_SUCCESS_SELECTORS`）。
 3. **短信验证码**：真实页面 `.receive_captcha_panel` / `.confirm_btn` 的输入方式（当前会先找面板内 `input` 聚焦键入，找不到则点击面板后直接键盘输入）。
 4. **保存确认**：真实点击 `.js_ipConfig_confirmBtn` 后弹窗关闭方式、是否存在「确定修改」二次确认（已注册自动接受对话框）、重新打开弹窗的按钮是否稳定。若真实页面在保存后刷新整页，回读步骤会自动重新定位「配置」链接。
-   - 复核（0.1.2 对应 199 NAS 实际环境）：J1900 上真实管理后台渲染耗时是否在默认 45 秒预算内；若仍超时，失败消息现在会给出 `URL=/标题=/正文=` 诊断，据此决定是否加大 `WECHATIP_PAGE_TIMEOUT`。
+   - 复核：J1900 等弱性能 NAS 实际环境上真实管理后台渲染耗时是否在默认 45 秒预算内；若仍超时，失败消息现在会给出 `URL=/标题=/正文=` 诊断，据此决定是否加大 `WECHATIP_PAGE_TIMEOUT`。
 5. **可信 IP 上限**：默认为 3；若你的应用类型允许更多/更少，请设置 `WECHATIP_TRUSTED_IP_LIMIT`。
 6. **多 IP 分隔符**：默认 `;`；若真实文本框只接受换行，请设 `WECHATIP_TRUSTED_IP_SEPARATOR=\n`。
 7. **保活效果**：企业微信实际会话时长与保活间隔的匹配情况——观察「上次保活」是否持续推进、会话是否长期保持有效；若仍经常过期，可把保活间隔调小（如 120 秒）。
@@ -379,6 +655,7 @@ cd web && npx tsc --noEmit
 9. **企业微信通知的真实 API**：首次在「设置 → 企业微信通知」填入真实 corpid / AgentId / Secret / 接收人并保存后点「发送测试消息」，确认能收到文本（若报 60020，先在管理后台把 NAS 公网 IP 加入该应用的「企业可信IP」）；触发一次真实登录失效（例如手动让会话过期或重启后换掉会话），确认能收到 textcard + 二维码图片消息，且在手机企业微信里扫码后网页弹窗能复用同一状态输入短信验证码、成功后收到「重新登录成功」通知。本地开发仅用 `mock_wecom_api.py` 等价验证过协议与流程。
 10. **登录鉴权**：升级到 0.1.3 后首次打开应显示登录页，用默认 `admin` / `admin123456` 登录；到「设置 → 账号与安全」改密码（另一个浏览器/设备用旧会话应立即 401）；重启容器后新密码仍有效、旧密码失效；登出后需重新登录；如果前面有反向代理请确认 `X-Forwarded-Proto`/`Host` 传递正确（影响 Secure Cookie 与限流 IP）。
 11. **版本检查**：公开仓库/配置 `WECHATIP_GITHUB_TOKEN` 时走 GitHub `releases/latest`；私有仓库匿名 404 时回退 GHCR 标签列表（`ghcr.io/v2/nikoyomi/wechat-ip/tags/list`）。推新版本 tag 并在 NAS 拉新镜像后，旧容器点「设置 → 关于与版本 → 检查更新」应看到「发现新版本」（无 Release 说明）；本地测试用 `mock_github_server.py` + `mock_ghcr_server.py` 覆盖了成功/404/401/限流/超时/缓存/token 缓存与 401 刷新/截断等分支，真实 GHCR/GitHub 端点仍需首次发版后确认。
+12. **企业微信回调与短信验证码交互（0.1.4）**：在设置页填好与后台一致的 Token / EncodingAESKey 并保存（状态「回调已配置」）后，到企业微信管理后台「接收消息 → 设置 API 接收」填 `https://<公网域名>/api/wecom/callback` 点保存，应验证通过（事件日志有「企业微信回调 URL 验证成功」）；用手机给应用发一条任意文本，应收到「当前无需输入短信验证码。」；触发一次真实登录失效并扫码，等企业微信里弹出「需要短信验证码」提醒后直接回复 6 位验证码（可试 `123456?`），应先后收到「已收到验证码，正在完成登录…」与「重新登录成功」；再故意回一个错码应收到「验证码不正确或已过期…」；同时确认事件日志/容器日志里没有 Token、EncodingAESKey 或验证码明文。本地开发仅用官方示例向量（GET echostr / POST 加密消息）与本地 mock 验证过协议、去重、接收人/AgentID 过滤与回复流程，真实企业微信后台的「接收消息」配置界面与安全模式回调尚未实测。
 
 如果真实页面与选择器不符，日志事件里会出现「未找到「企业可信IP」的配置入口」或「登录页面未找到二维码」等明确提示，选择器集中在 `backend/wechatip/wecom.py` 与 `login.py` 顶部常量，便于更新。
 
@@ -387,7 +664,8 @@ cd web && npx tsc --noEmit
 ## 已知限制
 
 - 单账号：只维护一个企业微信管理员账号的会话。
-- **企业微信通知**：短信验证码仍需回到网页输入（应用消息无法完成网页二次验证，通知会在该状态给出网页链接）；一次失效事件连续推送二维码达上限（默认 5 次）或登录二维码多次生成失败后会暂停自动推送，直到登录成功、重新保存通知设置或重启服务；主动「退出登录」后静默直到下次登录成功；调用企业微信 API 的服务器公网 IP 需在该应用的「企业可信IP」白名单中（否则 errcode 60020）；二维码以图片消息发送（`media/upload` 得到的 media_id 有效期约 3 天，仅用于当次推送）。
+- **企业微信通知**：未配置回调时短信验证码仍需回到网页输入（通知会在该状态给出网页链接）；一次失效事件连续推送二维码达上限（默认 5 次）或登录二维码多次生成失败后会暂停自动推送，直到登录成功、重新保存通知设置或重启服务；主动「退出登录」后静默直到下次登录成功；调用企业微信 API 的服务器公网 IP 需在该应用的「企业可信IP」白名单中（否则 errcode 60020）；二维码以图片消息发送（`media/upload` 得到的 media_id 有效期约 3 天，仅用于当次推送）。
+- **企业微信回调交互（v0.1.4）**：只处理文本消息；只在登录状态机处于 `need_captcha` 时提交验证码，且一次只提交一条；只接受通知接收人列表中的发送者（或 `@all`），消息带 `AgentID` 时必须与配置一致；仅支持安全模式（AES-256-CBC）回调，不支持明文/兼容模式；验证码提取为 4–8 位连续数字（多个时优先 6 位）；`MsgId` 去重表保存在内存（重启清空）；回复走 `message/send`，同样受「企业可信IP」限制（60020）；回调 URL 必须公网 HTTPS 可达并原样转发到容器 8723。
 - **登录鉴权（单账号、内网导向）**：只有一个管理员账号，用户名只能改环境变量（改后旧会话仍显示旧用户名直到重新登录，密码不变）；没有 2FA/找回密码流程（忘记密码按上文命令清空 `auth_password`）；会话是绝对过期（默认 7 天，不滑动续期）；登录失败限流计数在内存中，容器重启清零；HTTP 部署 Cookie 不带 Secure（需 HTTPS/反代才加密传输）。
 - **弱性能 NAS 与慢渲染**：企业微信管理后台 SPA 在 Celeron J1900 等设备上首次渲染可能需要十几秒；默认页面预算 45 秒、超时重试一次、单个动作 15 秒（可用 `WECHATIP_PAGE_TIMEOUT`/`WECHATIP_ACTION_TIMEOUT` 调整）。若网络/设备更慢仍超时，失败消息会带 URL/标题/正文摘要，可再加大预算；单应用最坏耗时约为 `2 × (PAGE_TIMEOUT + 单次动作)`，应用多时请耐心等待或错峰手动更新。
 - **批量添加**：一次最多 50 项；只识别以逗号/分号/顿号/空格/换行分隔的纯 ID 或应用管理页地址（URL 本身不能包含这些分隔符）；输入内重复只保留第一次出现并提示，已存在的应用跳过。
@@ -408,13 +686,15 @@ cd web && npx tsc --noEmit
 - **添加应用时提示无法识别**：请粘贴应用管理页完整地址（含 `#apps/modApiApp/<数字>`）或纯数字应用 ID。
 - **「发送测试消息」失败**：常见原因——`40013/40001`（corpid 或 Secret 填错）、`60020`（服务器公网 IP 不在该应用的「企业可信IP」白名单里，请先在管理后台手动加上 NAS 的公网 IP）、`81013`（接收人无效，检查 touser 成员账号或直接用 `@all`）、`40056`（AgentId 填错）。错误信息（含 errcode）会显示在按钮下方并记入事件日志。
 - **收不到登录失效通知**：确认通知已启用且配置完整（设置页右上角状态应为「已启用」）、没有点过「退出登录」（退出后静默到下次登录成功，或重新保存通知设置）、看「事件日志」里是否有「检测到登录失效，已通过企业微信推送登录二维码」或发送失败原因；推送上限（默认 5 次）用完后需重新登录/保存设置/重启。
+- **企业微信后台保存回调 URL 失败 / 提示回调验证失败**：确认后台填的 URL 是 `https://<公网域名>/api/wecom/callback`（反向代理需把该路径原样转发到容器 8723，保留查询串与请求体）；确认 WeChatIP 设置页已保存了与后台**完全一致**的 Token 与 EncodingAESKey，且「企业ID（corpid）」正确（receiveid 必须等于 corpid）；看「事件日志」里的原因——「签名校验失败」多为 Token/时间戳/随机数/密文不一致（检查 Token 是否填错或后台保存时 WeChatIP 里还没保存新 Token），「解密失败」多为 EncodingAESKey 不一致（注意必须 43 位，不要带 `=`），「ReceiveID 不匹配」为企业ID 不一致，「未配置回调」为 Token/EncodingAESKey/corpid 还没配齐。回调解密用的 AES-256 为纯标准库实现，已用官方示例向量验证，若仍失败可核对后台是否选了**安全模式**。
+- **在企业微信里回复验证码没反应 / 收到提示但登录没完成**：先看设置页状态是否为「回调已配置」，且企业微信后台消息加解密方式为「安全模式」；确认发送者成员账号在通知「接收人」列表里（或接收人填 `@all`）；确认当前确实处于「需要短信验证码」阶段（网页登录弹窗正在显示验证码面板，或刚收到过「已扫码，如提示需要短信验证码…」那条提醒）——其它时候只会回复「当前无需输入短信验证码。」或「未识别到验证码…」，不会触发登录；回复格式支持 `123456` / `123456?` / `123456？` / 含 4–8 位连续数字的文本（多个数字优先 6 位）；若事件日志出现「企业微信回调回复消息发送失败」多为 60020（服务器公网 IP 不在该应用「企业可信IP」里）；若是「验证码不正确或已过期」则说明提交到了页面但被企业微信拒绝，按提示重新扫码或输入新验证码。
 - **版本提示一直出现 / 想恢复提醒**：横幅上点「忽略此版本」会永久忽略该版本号（新版本仍会提示）；「本次不再提醒」只在当前浏览器标签页会话内生效。清除浏览器站点数据可重置。
 - **私有仓库（Private）下「检查更新」返回 404**：`0.1.1` 起会自动回退 GHCR 镜像标签（要求 GHCR package 为 Public）；若仍失败，可设置 `WECHATIP_GITHUB_TOKEN`（读取 Releases 权限）走 Release API，或检查 `WECHATIP_GHCR_REPOSITORY` 是否与本仓库一致。
 - **`0.1.0` 容器里打开页面 404 / 显示「前端尚未构建」**：`0.1.1` 已修复（Dockerfile 显式设置 `WECHATIP_STATIC_DIR=/app/web/dist`，且默认路径解析在 pip 安装布局下会兜底 `/app/web/dist` 与 `/app/data`），升级镜像即可。
 - **飞牛 NAS 的 Compose「构建」很慢 / 不想本地构建**：默认 `docker-compose.yml` 已不含 `build:`，只拉 GHCR 镜像；需要本地构建时才叠加 `-f docker-compose.build.yml`。
 - **想换端口**：修改 `docker-compose.yml` 中 `ports` 左侧端口即可（如 `"18723:8723"`）。
 - **查看容器日志**：`docker compose logs -f wechatip`（只有运行日志，不含 Cookie/Secret）。
-- **`docker compose pull` 拉不到镜像（unauthorized / denied）**：GHCR package 首次发布后默认可能是私有的——在 GitHub 仓库的 Packages 设置里把 `wechat-ip` 设为 Public，或在 NAS 上先 `docker login ghcr.io`。
+- **`docker compose pull` 拉不到镜像（unauthorized / denied / 超时）**：GHCR package 首次发布后默认可能是私有的——在 GitHub 仓库的 Packages 设置里把 `wechat-ip` 设为 Public，或在 NAS 上先 `docker login ghcr.io`。国内访问 GHCR 慢或失败时，可在 `.env` / 环境变量设置 `WECHATIP_IMAGE` 指向可用的 GHCR 镜像源（例如 `WECHATIP_IMAGE=ghcr.nju.edu.cn/nikoyomi/wechat-ip:latest`，以镜像源实际路径为准），再 `docker compose pull && docker compose up -d`；也可以本地构建（见下一条）。
 - **`docker compose build` 很慢或下载失败**：构建需要访问 npm、PyPI 与 Playwright 浏览器 CDN（下载约 100MB 的 headless shell）。网络不佳时优先使用 GHCR 镜像（`docker compose pull`）；必须本地构建时可配置代理/镜像源，或设置 `PLAYWRIGHT_DOWNLOAD_HOST` 指向可用的 Playwright 镜像。
 
 ---
@@ -435,10 +715,11 @@ WeChatIP/
 │   ├── scheduler.py  ip_service.py  app_ids.py
 │   ├── browser.py  wecom.py  login.py
 │   ├── auth.py                         # 网页登录鉴权（密码哈希 / 会话 / 限流）
-│   └── notify.py  version.py          # 企业微信通知 / 版本检查
+│   ├── notify.py  version.py           # 企业微信通知 / 版本检查
+│   ├── callback.py  wecom_crypto.py    # 企业微信回调处理 / 回调加解密与签名（纯标准库 AES-256）
 ├── web/                       # React + TypeScript + Vite + Tailwind CSS v4 前端
 │   ├── index.html  vite.config.ts  tsconfig.json  package.json
-│   └── src/{main.tsx,App.tsx,styles.css,api.ts,hooks.ts,format.ts,version.ts,authValidation.ts,icons.tsx,types.ts}
+│   └── src/{main.tsx,App.tsx,styles.css,api.ts,hooks.ts,format.ts,version.ts,authValidation.ts,notifyValidation.ts,icons.tsx,types.ts}
 │       ├── components/{AppShell,LoginPage,LoginModal,Toast,EventRow,UpdateNotice,ui}.tsx
 │       └── pages/{Dashboard,AppsPage,EventsPage,SettingsPage}.tsx
 ├── 测试/                      # 测试、假站点/假 API、演示与截图（见“测试”一节）
@@ -456,7 +737,7 @@ WeChatIP/
 | 总览（暗色 / 亮色） | `01-dashboard-dark.png` · `02-dashboard-light.png` |
 | 应用管理（单个 / 批量添加结果） | `03-apps.png` · `03b-apps-batch-add.png` |
 | 事件日志 | `04-events.png` |
-| 设置（基础 / 企业微信通知 + 测试发送 / 关于与版本 / 账号与安全 + 修改密码） | `05-settings.png` · `05b-settings-notify.png` · `05c-settings-about.png` · `05d-settings-password.png` |
+| 设置（基础 / 企业微信通知 + 测试发送 / 回调地址、Token、EncodingAESKey 与回调状态 / 关于与版本 / 账号与安全 + 修改密码） | `05-settings.png` · `05b-settings-notify.png` · `05e-settings-callback.png` · `05c-settings-about.png` · `05d-settings-password.png` |
 | 扫码登录弹窗（二维码 / 短信验证码 / 错误 / 成功 / 过期） | `07-login-qr.png` · `12-login-captcha.png` · `13-login-captcha-error.png` · `14-login-success.png` · `15-login-expired.png` |
 | 登录失效告警（已启用通知 → 自动推送二维码） | `16-dashboard-session-expired.png` |
 | 发现新版本提示 / 关于页检查更新 | `17-update-banner.png` · `18-settings-about-update.png` |
@@ -471,6 +752,9 @@ WeChatIP/
 <p>
   <img src="测试/screenshots/16-dashboard-session-expired.png" alt="登录失效（自动推送二维码）" width="49%" />
   <img src="测试/screenshots/17-update-banner.png" alt="发现新版本" width="49%" />
+</p>
+<p>
+  <img src="测试/screenshots/05e-settings-callback.png" alt="企业微信回调配置（回调地址 / Token / EncodingAESKey / 回调状态）" width="100%" />
 </p>
 
 ## 设计说明与取舍
@@ -489,6 +773,9 @@ WeChatIP/
 - **为什么这样设计登录鉴权**：用户名固定来自环境变量（不提供页面修改，避免被已登录会话悄悄改账号）；密码用 PBKDF2-HMAC-SHA256+随机盐只存哈希（不引入额外依赖、J1900 可接受）；会话 token 随机 256 位、库里只存 SHA-256 哈希；Cookie 用 HttpOnly+SameSite=Lax 且 HTTP 不强制 Secure（否则内网 http 无法登录）；改密码保留当前会话、踢掉其它会话（体验与安全折中）；限流同时按 IP 与账号计数（防单 IP 爆破也防撞库），计数在内存中（单进程足够，重启清零可接受）；初始密码在首次启动时哈希落库，之后环境变量不再生效（避免“删掉 env 又变回默认密码”）。
 - **为什么页面判定不只靠选择器、超时要可配且带诊断**：弱性能 NAS 上 SPA 渲染可能超过 10 秒且选择器可能改版——用「URL 非 loginpage + 轮询关键选择器/正文关键字」尽快继续，预算默认 45 秒并重试一次（重试用 `reload`，因为同 URL 仅改 hash 的 `goto` 不会重新加载页面）；失败时把去掉 query 的 URL/标题/正文摘要写进应用状态，下一轮无需盲猜。
 - **为什么批量添加逐项报告**：一次粘贴多个 ID 时，坏项/重复项不应拖累其它有效项；后端 `POST /api/apps/batch` 返回 `added`/`skipped`/`invalid` 三类明细与中文汇总（前端另有输入预览）。
+- **为什么回调加解密用纯标准库 AES**：项目原本没有加密依赖，为回调引入 `cryptography`/`pycryptodomex` 会增加原生依赖与镜像体积（NAS 多架构还要赌 wheel）；回调消息只有几百字节、频率极低，纯 Python AES-256 每次只需毫秒级，配合 FIPS-197 / NIST SP 800-38A 已知答案向量和企业微信官方示例向量做单元测试，可靠性可验证且零额外依赖。
+- **为什么回调要「立即 200 + 后台提交」**：企业微信要求 5 秒内响应，否则重试；而真实验证码提交可能等待页面跳转数秒。回调里只做验签/解密/过滤/去重，验证码提交与回复发送都放到后台任务（单条串行锁），既满足 5 秒限制，也能在提交失败时再回复提示；按 `MsgId` 去重避免重试导致重复提交。
+- **为什么回调与通知共用一套配置**：回调配置（Token / EncodingAESKey / 复用 corpid）就在「企业微信通知」卡片里，回复消息与二维码推送共用同一个应用/Secret/接收人，无需重复配置；接收人列表直接作为「谁可以回复验证码」的白名单，避免任意可见范围内成员都能提交验证码。
 
 ## 致谢
 

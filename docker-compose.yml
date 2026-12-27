@@ -45,7 +45,9 @@ services:
       # WECHATIP_NOTIFY_AGENT_ID: "0"            # 应用 AgentId
       # WECHATIP_NOTIFY_SECRET: ""               # 应用 Secret（也可在页面填写，只写不读）
       # WECHATIP_NOTIFY_TOUSER: "@all"           # 接收人，多个用 | 分隔
-      # WECHATIP_NOTIFY_BASE_URL: ""             # 站点地址（消息里的链接），留空自动取访问地址
+      # WECHATIP_NOTIFY_BASE_URL: ""             # 站点地址（消息链接与回调地址展示用），留空自动取访问地址；页面空值也回退此值
+      # WECHATIP_NOTIFY_CALLBACK_TOKEN: ""       # 企业微信「接收消息」回调 Token（字母数字 1–64 位；也可在页面填写，只写不读）
+      # WECHATIP_NOTIFY_CALLBACK_AES_KEY: ""     # 企业微信回调 EncodingAESKey（43 位 Base64；也可在页面填写，只写不读）
       # WECHATIP_NOTIFY_MAX_PUSHES: "5"          # 一次失效事件最多连续推送二维码次数
       # WECHATIP_NOTIFY_MIN_INTERVAL: "30"       # 二维码两次推送的最小间隔（秒）
       # WECHATIP_WECOM_API_ORIGIN: "https://qyapi.weixin.qq.com"

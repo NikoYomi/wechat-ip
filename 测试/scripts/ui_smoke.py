@@ -20,6 +20,8 @@ from pathlib import Path
 import httpx
 from playwright.async_api import async_playwright
 
+from wechatip.wecom_crypto import WeComCrypto
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = Path(__file__).resolve().parent
 SHOTS = ROOT / "测试" / "screenshots"
@@ -201,6 +203,7 @@ async def no_horizontal_scroll(page, label: str) -> None:
 async def run_main_flow(browser, origin: str) -> None:
     print("场景：主流程（桌面 1440×1000）")
     ctx = await browser.new_context(viewport={"width": 1440, "height": 1000}, locale="zh-CN")
+    await ctx.grant_permissions(["clipboard-read", "clipboard-write"], origin=origin)
     page = await ctx.new_page()
     errors = attach_error_collectors(page)
 
@@ -325,17 +328,25 @@ async def run_main_flow(browser, origin: str) -> None:
     await page.get_by_role("heading", name="设置").wait_for()
     # 关于与版本：mock GitHub 返回 v0.1.0 = 当前版本
     await page.get_by_text("已是最新版本").first.wait_for(timeout=10000)
-    await page.get_by_text("v0.1.3 · 会话仅保存在本机").wait_for()
+    await page.get_by_text("v0.1.4 · 会话仅保存在本机").wait_for()
     await settle(page)
     await shot(page, "05-settings.png")
     await page.get_by_label("IP 检测间隔").select_option("300")
 
+    # 回调地址初始按当前访问地址拼接；未配置时状态显示「回调未配置」
+    callback_url_input = page.locator("#notify-callback-url")
+    assert await callback_url_input.input_value() == origin + "/api/wecom/callback"
+    await page.get_by_text("回调未配置").wait_for()
+
     notify_secret = "demo-secret-value-123"
+    callback_token = "DemoCallbackToken123"
+    callback_aes_key = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/abcde"  # 43 位
     await page.get_by_label("企业ID（corpid）").fill("wwdemocorp")
     await page.get_by_label("应用 AgentId").fill("1000002")
     await page.get_by_label("应用 Secret").fill(notify_secret)
     await page.get_by_label("接收人（touser）").fill("@all")
     await page.get_by_label("站点地址（可选）").fill("http://192.0.2.99:8723")
+    assert await callback_url_input.input_value() == "http://192.0.2.99:8723/api/wecom/callback"
     await page.get_by_role("switch", name="启用企业微信通知").click()
 
     # Secret 输入框可切换显示/隐藏
@@ -350,20 +361,63 @@ async def run_main_flow(browser, origin: str) -> None:
     await page.get_by_role("button", name="发送测试消息").click()
     await page.get_by_text("请先保存通知设置，再发送测试消息").first.wait_for()
 
+    # 回调配置：客户端校验（Token 非法字符 → EncodingAESKey 长度错误），不会发出保存请求
+    callback_token_input = page.locator("#notify-callback-token")
+    callback_aes_input = page.locator("#notify-callback-aes-key")
+    assert await callback_token_input.get_attribute("type") == "password"
+    assert await callback_aes_input.get_attribute("type") == "password"
+    await page.get_by_label("回调 Token").fill("bad token!")
+    await page.get_by_label("回调 EncodingAESKey").fill("short")
     await page.get_by_role("button", name="保存设置").click()
-    await page.get_by_text("设置已保存").wait_for()
+    await page.get_by_role("alert").filter(has_text="回调 Token 只能包含字母和数字").first.wait_for()
+    await page.get_by_label("回调 Token").fill(callback_token)
+    await page.get_by_role("button", name="保存设置").click()
+    await page.get_by_role("alert").filter(has_text="EncodingAESKey 必须为 43 位").first.wait_for()
+    # 回调密钥可切换显示/隐藏
+    await page.get_by_role("button", name="显示回调密钥").click()
+    assert await callback_token_input.get_attribute("type") == "text"
+    assert await callback_aes_input.get_attribute("type") == "text"
+    await page.get_by_role("button", name="隐藏回调密钥").click()
+    assert await callback_token_input.get_attribute("type") == "password"
+    assert await callback_aes_input.get_attribute("type") == "password"
+    await page.get_by_label("回调 EncodingAESKey").fill(callback_aes_key)
+
+    # 复制回调地址
+    await page.get_by_role("button", name="复制回调地址").click()
+    await page.get_by_text("回调地址已复制").first.wait_for()
+    copied_text = await page.evaluate("navigator.clipboard.readText()")
+    assert copied_text == "http://192.0.2.99:8723/api/wecom/callback", copied_text
+
+    await page.get_by_role("button", name="保存设置").click()
+    await page.get_by_text("设置已保存").first.wait_for()
     await wait_until(
         lambda: page.get_by_role("button", name="保存设置").is_disabled(),
         message="保存设置按钮已禁用",
     )
-    # 保存后 Secret 输入框清空并显示「已配置，留空保持不变」，页面与接口都不回显明文
+    # 保存后 Secret 与回调密钥输入框清空并显示「已配置，留空保持不变」，页面与接口都不回显明文
     await wait_until(
         lambda: secret_input.evaluate(
             "el => el.placeholder === '已配置，留空保持不变' && el.value === ''"
         ),
         message="Secret 输入框已清空并提示已配置",
     )
-    assert notify_secret not in await page.content(), "页面上出现了 Secret 明文"
+    await wait_until(
+        lambda: callback_token_input.evaluate(
+            "el => el.placeholder === '已配置，留空保持不变' && el.value === ''"
+        ),
+        message="回调 Token 输入框已清空并提示已配置",
+    )
+    await wait_until(
+        lambda: callback_aes_input.evaluate(
+            "el => el.placeholder === '已配置，留空保持不变' && el.value === ''"
+        ),
+        message="回调 EncodingAESKey 输入框已清空并提示已配置",
+    )
+    await page.get_by_text("回调已配置").first.wait_for()
+    page_html = await page.content()
+    assert notify_secret not in page_html, "页面上出现了 Secret 明文"
+    assert callback_token not in page_html, "页面上出现了回调 Token 明文"
+    assert callback_aes_key not in page_html, "页面上出现了 EncodingAESKey 明文"
 
     async with httpx.AsyncClient(base_url=origin) as client:
         login_res = await client.post(
@@ -373,8 +427,12 @@ async def run_main_flow(browser, origin: str) -> None:
         settings_res = await client.get("/api/settings")
         settings = settings_res.json()
         assert notify_secret not in settings_res.text, "设置接口回显了 Secret"
+        assert callback_token not in settings_res.text, "设置接口回显了回调 Token"
+        assert callback_aes_key not in settings_res.text, "设置接口回显了 EncodingAESKey"
         events_text = (await client.get("/api/events?limit=50")).text
         assert notify_secret not in events_text, "事件日志泄漏了 Secret"
+        assert callback_token not in events_text, "事件日志泄漏了回调 Token"
+        assert callback_aes_key not in events_text, "事件日志泄漏了 EncodingAESKey"
     assert settings["ip_check_interval"] == 300, settings
     notify_info = settings["notify"]
     assert notify_info["enabled"] is True and notify_info["configured"] is True
@@ -382,7 +440,30 @@ async def run_main_flow(browser, origin: str) -> None:
     assert notify_info["corpid"] == "wwdemocorp"
     assert notify_info["agent_id"] == 1000002
     assert notify_info["base_url"] == "http://192.0.2.99:8723"
+    assert notify_info["has_callback_token"] is True
+    assert notify_info["has_callback_aes_key"] is True
+    assert notify_info["callback_configured"] is True
     assert "secret" not in notify_info
+    assert "callback_token" not in notify_info and "callback_aes_key" not in notify_info
+
+    # 真实服务端到端：未登录也能访问回调（GET 验证），其他 API 仍 401
+    crypto = WeComCrypto(callback_token, callback_aes_key, "wwdemocorp")
+    echo_plain = "1616140317555161061"
+    echostr = crypto.encrypt(echo_plain)
+    cb_params = {
+        "msg_signature": crypto.signature("1700000000", "smoke-nonce", echostr),
+        "timestamp": "1700000000",
+        "nonce": "smoke-nonce",
+        "echostr": echostr,
+    }
+    async with httpx.AsyncClient(base_url=origin) as anon:
+        assert (await anon.get("/api/status")).status_code == 401
+        cb_res = await anon.get("/api/wecom/callback", params=cb_params)
+        assert cb_res.status_code == 200 and cb_res.text == echo_plain, cb_res.text
+        bad = await anon.get(
+            "/api/wecom/callback", params={**cb_params, "msg_signature": "0" * 40}
+        )
+        assert bad.status_code == 403
 
     # 发送测试消息（走本地假企业微信 API）
     await page.get_by_role("button", name="发送测试消息").click()
@@ -397,6 +478,7 @@ async def run_main_flow(browser, origin: str) -> None:
     assert notify_secret not in events_text
     await settle(page, 300)
     await shot(page, "05b-settings-notify.png")
+    await shot(page, "05e-settings-callback.png")
 
     # 关于与版本：手动「检查更新」仍为最新
     await page.get_by_role("button", name="检查更新").click()
@@ -647,14 +729,14 @@ async def run_update_scene(browser, origin: str) -> None:
 
     await login_ui(page, origin)
     await page.get_by_text("发现新版本 v9.9.9").first.wait_for(timeout=10000)
-    await page.get_by_text("v0.1.3").first.wait_for()
+    await page.get_by_text("v0.1.4").first.wait_for()
     await settle(page, 500)
     await shot(page, "17-update-banner.png")
 
     # 设置 → 关于与版本：显示更新信息与 Release 链接
     await page.locator("aside").get_by_role("button", name="设置").click()
     await page.get_by_role("heading", name="设置").wait_for()
-    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.3）").wait_for()
+    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.4）").wait_for()
     release_link = page.get_by_role("link", name="查看 Release", exact=True)
     assert (
         await release_link.get_attribute("href")
@@ -662,7 +744,7 @@ async def run_update_scene(browser, origin: str) -> None:
     )
     await page.get_by_role("button", name="检查更新").click()
     await page.wait_for_timeout(500)
-    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.3）").wait_for()
+    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.4）").wait_for()
     await settle(page, 200)
     await shot(page, "18-settings-about-update.png")
 
@@ -706,7 +788,7 @@ async def run_update_ghcr_scene(browser, origin: str) -> None:
 
     await login_ui(page, origin)
     await page.get_by_text("发现新版本 v0.2.0").first.wait_for(timeout=10000)
-    await page.get_by_text("v0.1.3").first.wait_for()
+    await page.get_by_text("v0.1.4").first.wait_for()
     # 回退模式下没有 Release 说明与发布时间，前端仍要正常展示且不报错
     assert await page.get_by_text("Release 说明").count() == 0
     assert await page.get_by_text("发布于").count() == 0
@@ -721,7 +803,7 @@ async def run_update_ghcr_scene(browser, origin: str) -> None:
     # 设置 → 关于与版本：无备注也正常显示
     await page.locator("aside").get_by_role("button", name="设置").click()
     await page.get_by_role("heading", name="设置").wait_for()
-    await page.get_by_text("发现新版本 v0.2.0（当前 v0.1.3）").wait_for()
+    await page.get_by_text("发现新版本 v0.2.0（当前 v0.1.4）").wait_for()
     about_link = page.get_by_role("link", name="查看 Release", exact=True)
     assert (
         await about_link.get_attribute("href")

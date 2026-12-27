@@ -338,15 +338,22 @@ export function Dashboard({
               <IconBell className="h-3.5 w-3.5" />
               企业微信通知
             </span>
-            {notify.active ? (
-              <StatusPill tone="info" icon={<IconSend className={SMALL} />}>
-                正在推送登录二维码（{notify.pushes}/{notify.max_qr_pushes}）
-              </StatusPill>
-            ) : (
-              <StatusPill tone={notifyBadge.tone} icon={notifyBadge.icon}>
-                {notifyBadge.label}
-              </StatusPill>
-            )}
+            <span className="flex flex-wrap items-center justify-end gap-1.5">
+              {notify.active ? (
+                <StatusPill tone="info" icon={<IconSend className={SMALL} />}>
+                  正在推送登录二维码（{notify.pushes}/{notify.max_qr_pushes}）
+                </StatusPill>
+              ) : (
+                <StatusPill tone={notifyBadge.tone} icon={notifyBadge.icon}>
+                  {notifyBadge.label}
+                </StatusPill>
+              )}
+              {notify.callback_configured ? (
+                <StatusPill tone="ok" icon={<IconCheckCircle className={SMALL} />}>
+                  回调已配置
+                </StatusPill>
+              ) : null}
+            </span>
           </div>
 
           {session.check_error ? (

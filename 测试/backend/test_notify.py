@@ -358,8 +358,9 @@ class TestNotifyConfig:
             assert cfg.touser == "u1|u2" and cfg.enabled is True
             assert cfg.corpid == "envcorp" and cfg.secret == "env-secret"  # 其余仍取 env
 
+            # 旧数据里的 base_url="" 视为未设置，回退环境变量默认值（不能顶掉 env）
             db.set_kv(NOTIFY_KV_KEY, {"base_url": ""})
-            assert load_notify_config(settings, db).base_url == ""  # 显式清空覆盖 env
+            assert load_notify_config(settings, db).base_url == "http://env.example:8723"
 
             db.set_kv(NOTIFY_KV_KEY, {"secret": "   "})
             assert load_notify_config(settings, db).secret == "env-secret"  # 空白不覆盖

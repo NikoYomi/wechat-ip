@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .ip_service import DEFAULT_IP_SOURCES
+from .wecom_crypto import validate_callback_aes_key, validate_callback_token
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -153,6 +154,9 @@ class Settings:
     notify_secret: str = ""
     notify_touser: str = "@all"
     notify_base_url: str = ""
+    # 企业微信「接收消息」回调（可选；仅配置后启用 /api/wecom/callback 交互）
+    notify_callback_token: str = ""
+    notify_callback_aes_key: str = ""
     notify_max_qr_pushes: int = 5
     notify_min_interval: int = 30
     # 版本检查（GitHub Releases / 私有仓库回退 GHCR 镜像标签）；空表示使用默认仓库
@@ -214,6 +218,16 @@ class Settings:
         notify_min_interval = _parse_int(env, "WECHATIP_NOTIFY_MIN_INTERVAL", 30)
         if not 0 <= notify_min_interval <= 3600:
             raise ValueError("WECHATIP_NOTIFY_MIN_INTERVAL 需在 0–3600 秒之间")
+        notify_callback_token = (env.get("WECHATIP_NOTIFY_CALLBACK_TOKEN") or "").strip()
+        if notify_callback_token and not validate_callback_token(notify_callback_token):
+            raise ValueError(
+                "WECHATIP_NOTIFY_CALLBACK_TOKEN 格式不正确：只能包含字母和数字，长度 1–64 位"
+            )
+        notify_callback_aes_key = (env.get("WECHATIP_NOTIFY_CALLBACK_AES_KEY") or "").strip()
+        if notify_callback_aes_key and not validate_callback_aes_key(notify_callback_aes_key):
+            raise ValueError(
+                "WECHATIP_NOTIFY_CALLBACK_AES_KEY 格式不正确：必须为 43 位 Base64 字符（A–Z、a–z、0–9、+、/）"
+            )
 
         ghcr_repository = (env.get("WECHATIP_GHCR_REPOSITORY") or "nikoyomi/wechat-ip").strip().strip("/")
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", ghcr_repository):
@@ -278,6 +292,8 @@ class Settings:
             notify_secret=(env.get("WECHATIP_NOTIFY_SECRET") or "").strip(),
             notify_touser=(env.get("WECHATIP_NOTIFY_TOUSER") or "@all").strip() or "@all",
             notify_base_url=(env.get("WECHATIP_NOTIFY_BASE_URL") or "").strip().rstrip("/"),
+            notify_callback_token=notify_callback_token,
+            notify_callback_aes_key=notify_callback_aes_key,
             notify_max_qr_pushes=notify_max_pushes,
             notify_min_interval=notify_min_interval,
             update_url=(env.get("WECHATIP_UPDATE_URL") or "").strip(),

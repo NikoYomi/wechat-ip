@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from .api import router as api_router
 from .auth import COOKIE_NAME, AuthService
 from .browser import BrowserManager
+from .callback import WeComCallbackService
 from .config import Settings
 from .db import Database
 from .ip_service import IpDetector
@@ -103,6 +104,7 @@ def create_app(
             poll_interval=notify_poll_interval,
         )
         scheduler.on_session_invalid = notify.handle_session_invalid
+        wecom_callback = WeComCallbackService(db, notify, actual_login)
         checker = version_checker or VersionChecker(
             current_version=get_version(),
             update_url=settings.update_url or None,
@@ -120,6 +122,7 @@ def create_app(
         app.state.login = actual_login
         app.state.scheduler = scheduler
         app.state.notify = notify
+        app.state.wecom_callback = wecom_callback
         app.state.version_checker = checker
         app.state.started_at = time.time()
 
@@ -131,6 +134,8 @@ def create_app(
         try:
             yield
         finally:
+            with contextlib.suppress(Exception):
+                await wecom_callback.shutdown()
             with contextlib.suppress(Exception):
                 await notify.shutdown()
             await scheduler.stop()
@@ -152,10 +157,13 @@ def create_app(
     app.include_router(api_router)
 
     def _is_public_path(path: str) -> bool:
-        """无需登录即可访问：健康检查、/api/auth/* 与所有非 /api 的静态前端资源（登录页需要）。"""
+        """无需登录即可访问：健康检查、/api/auth/*、企业微信回调与静态前端资源。"""
         if path == "/api/health":
             return True
         if path.startswith("/api/auth/"):
+            return True
+        if path == "/api/wecom/callback":
+            # 企业微信服务器回调：不能要求网页登录 Cookie，按回调签名/加解密校验身份
             return True
         return not path.startswith("/api/")
 

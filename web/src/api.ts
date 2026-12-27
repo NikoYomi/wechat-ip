@@ -80,6 +80,8 @@ export interface NotifySettingsPatch {
   secret?: string;
   touser?: string;
   base_url?: string;
+  callback_token?: string;
+  callback_aes_key?: string;
 }
 
 export interface SettingsPatch {

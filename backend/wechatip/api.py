@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 from .app_ids import (
@@ -91,6 +92,8 @@ class NotifyPatchBody(BaseModel):
     secret: str | None = None
     touser: str | None = None
     base_url: str | None = None
+    callback_token: str | None = None
+    callback_aes_key: str | None = None
 
 
 class SettingsPatchBody(BaseModel):
@@ -357,6 +360,24 @@ async def patch_settings(request: Request, body: SettingsPatchBody) -> dict:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _settings_payload(request.app)
+
+
+# ---------- 企业微信回调（公开接口，由回调签名/加解密校验身份） ----------
+@router.get("/wecom/callback", include_in_schema=False)
+async def wecom_callback_verify(request: Request):
+    callback = getattr(request.app.state, "wecom_callback", None)
+    if callback is None:
+        return PlainTextResponse("forbidden", status_code=403)
+    return await callback.handle_verify(request.query_params)
+
+
+@router.post("/wecom/callback", include_in_schema=False)
+async def wecom_callback_receive(request: Request):
+    callback = getattr(request.app.state, "wecom_callback", None)
+    if callback is None:
+        return PlainTextResponse("forbidden", status_code=403)
+    body = await request.body()
+    return await callback.handle_message(request.query_params, body)
 
 
 @router.post("/settings/notify/test")

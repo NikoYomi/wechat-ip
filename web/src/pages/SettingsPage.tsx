@@ -5,12 +5,15 @@ import { useToast } from "../components/Toast";
 import { Button, Card, InlineError, PageHeader, StatusPill, Toggle, type Tone } from "../components/ui";
 import { validatePasswordChange } from "../authValidation";
 import { formatDateTime } from "../format";
+import { buildCallbackUrl, validateCallbackInputs } from "../notifyValidation";
 import {
   IconAlertTriangle,
   IconArrowUp,
   IconBell,
+  IconCheck,
   IconCheckCircle,
   IconClock,
+  IconCopy,
   IconEye,
   IconEyeOff,
   IconInfo,
@@ -55,6 +58,8 @@ interface NotifyFormState {
   secret: string;
   touser: string;
   baseUrl: string;
+  callbackToken: string;
+  callbackAesKey: string;
 }
 
 function notifyFormFrom(notify: NotifySettingsInfo): NotifyFormState {
@@ -65,6 +70,8 @@ function notifyFormFrom(notify: NotifySettingsInfo): NotifyFormState {
     secret: "",
     touser: notify.touser,
     baseUrl: notify.base_url,
+    callbackToken: "",
+    callbackAesKey: "",
   };
 }
 
@@ -122,6 +129,9 @@ export function SettingsPage({
   const [autoUpdate, setAutoUpdate] = useState(settings.auto_update);
   const [notifyForm, setNotifyForm] = useState<NotifyFormState>(() => notifyFormFrom(notify));
   const [showSecret, setShowSecret] = useState(false);
+  const [showCallbackSecrets, setShowCallbackSecrets] = useState(false);
+  const [callbackError, setCallbackError] = useState<string | null>(null);
+  const [copiedCallbackUrl, setCopiedCallbackUrl] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<NotifyTestResult | null>(null);
@@ -174,7 +184,16 @@ export function SettingsPage({
     // 保存/刷新后以服务端已保存的通知配置为准；Secret 输入框始终清空（不回显）
     setNotifyForm(notifyFormFrom(notify));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [notify.enabled, notify.corpid, notify.agent_id, notify.touser, notify.base_url]);
+  }, [
+    notify.enabled,
+    notify.corpid,
+    notify.agent_id,
+    notify.touser,
+    notify.base_url,
+    notify.has_callback_token,
+    notify.has_callback_aes_key,
+    notify.callback_configured,
+  ]);
 
   const intervalDirty =
     ipInterval !== settings.ip_check_interval ||
@@ -188,16 +207,36 @@ export function SettingsPage({
     notifyForm.agentId.trim() !== savedAgentId ||
     notifyForm.touser.trim() !== notify.touser ||
     notifyForm.baseUrl.trim().replace(/\/+$/, "") !== notify.base_url ||
-    notifyForm.secret.trim() !== "";
+    notifyForm.secret.trim() !== "" ||
+    notifyForm.callbackToken.trim() !== "" ||
+    notifyForm.callbackAesKey.trim() !== "";
 
   const dirty = intervalDirty || notifyDirty;
 
   const updateNotifyForm = (patch: Partial<NotifyFormState>) => {
     setNotifyForm((prev) => ({ ...prev, ...patch }));
     setTestResult(null);
+    if ("callbackToken" in patch || "callbackAesKey" in patch) {
+      setCallbackError(null);
+    }
   };
 
   const handleSave = async () => {
+    if (notifyDirty) {
+      const invalid = validateCallbackInputs(
+        notifyForm.callbackToken,
+        notifyForm.callbackAesKey,
+        {
+          hasToken: notify.has_callback_token,
+          hasAesKey: notify.has_callback_aes_key,
+        },
+      );
+      if (invalid) {
+        setCallbackError(invalid);
+        pushToast("error", invalid);
+        return;
+      }
+    }
     setSaving(true);
     try {
       const payload: SettingsPatch = {};
@@ -216,10 +255,21 @@ export function SettingsPage({
         };
         const secret = notifyForm.secret.trim();
         if (secret) payload.notify.secret = secret;
+        const callbackToken = notifyForm.callbackToken.trim();
+        const callbackAesKey = notifyForm.callbackAesKey.trim();
+        if (callbackToken) payload.notify.callback_token = callbackToken;
+        if (callbackAesKey) payload.notify.callback_aes_key = callbackAesKey;
       }
       await api.updateSettings(payload);
-      setNotifyForm((prev) => ({ ...prev, secret: "" }));
+      setNotifyForm((prev) => ({
+        ...prev,
+        secret: "",
+        callbackToken: "",
+        callbackAesKey: "",
+      }));
       setShowSecret(false);
+      setShowCallbackSecrets(false);
+      setCallbackError(null);
       setTestResult(null);
       pushToast("success", "设置已保存，新配置已生效");
       await onChanged();
@@ -256,6 +306,38 @@ export function SettingsPage({
   const inputClass =
     "focus-ring h-11 w-full rounded-xl border border-line bg-surface-raised px-3.5 text-sm text-ink placeholder:text-ink-faint";
   const notifyBadge = notifyStatusMeta(notify);
+  const callbackUrl = buildCallbackUrl(notifyForm.baseUrl, window.location.origin);
+
+  const handleCopyCallbackUrl = async () => {
+    const markCopied = () => {
+      setCopiedCallbackUrl(true);
+      pushToast("success", "回调地址已复制");
+      window.setTimeout(() => setCopiedCallbackUrl(false), 2000);
+    };
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("clipboard unavailable");
+      await navigator.clipboard.writeText(callbackUrl);
+      markCopied();
+      return;
+    } catch {
+      // 非安全上下文或未授权剪贴板：退回旧式复制
+    }
+    try {
+      const helper = document.createElement("textarea");
+      helper.value = callbackUrl;
+      helper.setAttribute("readonly", "");
+      helper.style.position = "fixed";
+      helper.style.opacity = "0";
+      document.body.appendChild(helper);
+      helper.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(helper);
+      if (!ok) throw new Error("copy failed");
+      markCopied();
+    } catch {
+      pushToast("error", "复制失败，请手动选择回调地址复制");
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -360,9 +442,23 @@ export function SettingsPage({
               检测到未登录或 Cookie 失效时，自动通过企业微信自建应用消息把登录二维码推送给你，直接在微信里扫码即可重新登录，无需自己打开网页。
             </p>
           </div>
-          <StatusPill tone={notifyBadge.tone} icon={notifyBadge.icon}>
-            {notifyBadge.label}
-          </StatusPill>
+          <div className="flex flex-wrap items-center gap-2">
+            <StatusPill tone={notifyBadge.tone} icon={notifyBadge.icon}>
+              {notifyBadge.label}
+            </StatusPill>
+            <StatusPill
+              tone={notify.callback_configured ? "ok" : "neutral"}
+              icon={
+                notify.callback_configured ? (
+                  <IconCheckCircle className="h-3.5 w-3.5" />
+                ) : (
+                  <IconInfo className="h-3.5 w-3.5" />
+                )
+              }
+            >
+              {notify.callback_configured ? "回调已配置" : "回调未配置"}
+            </StatusPill>
+          </div>
         </div>
 
         <div className="mt-5 grid gap-4 sm:grid-cols-2">
@@ -468,9 +564,122 @@ export function SettingsPage({
               className={inputClass}
             />
             <p id="notify-base-url-help" className="text-xs text-ink-muted">
-              用于通知消息里的链接（自动追加 ?login=1 打开登录弹窗）；留空则使用最近一次访问本页面的地址。
+              用于通知消息里的链接（自动追加 ?login=1 打开登录弹窗）与下方回调地址；留空则使用最近一次访问本页面的地址。
             </p>
           </div>
+        </div>
+
+        <div className="mt-5 rounded-2xl border border-line bg-surface-raised/60 p-4">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold text-ink">短信验证码回调（可选）</h3>
+              <p className="mt-0.5 max-w-2xl text-xs text-ink-muted">
+                配置企业微信「接收消息」回调后，登录需要短信验证码时可直接在企业微信里回复验证码，无需打开网页。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowCallbackSecrets((prev) => !prev)}
+              aria-label={showCallbackSecrets ? "隐藏回调密钥" : "显示回调密钥"}
+              aria-pressed={showCallbackSecrets}
+              className="focus-ring inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs text-ink-muted transition-colors hover:bg-ink/5 hover:text-ink"
+            >
+              {showCallbackSecrets ? <IconEyeOff className="h-4 w-4" /> : <IconEye className="h-4 w-4" />}
+              {showCallbackSecrets ? "隐藏密钥" : "显示密钥"}
+            </button>
+          </div>
+
+          <div className="mt-4 space-y-1.5">
+            <label htmlFor="notify-callback-url" className="block text-sm font-medium text-ink">
+              回调地址
+            </label>
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+              <input
+                id="notify-callback-url"
+                name="callback_url"
+                type="text"
+                readOnly
+                value={callbackUrl}
+                onFocus={(event) => event.currentTarget.select()}
+                className={`${inputClass} flex-1 font-mono text-xs sm:text-sm`}
+              />
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void handleCopyCallbackUrl()}
+                icon={
+                  copiedCallbackUrl ? (
+                    <IconCheck className="h-4 w-4" />
+                  ) : (
+                    <IconCopy className="h-4 w-4" />
+                  )
+                }
+                className="shrink-0"
+              >
+                {copiedCallbackUrl ? "已复制" : "复制回调地址"}
+              </Button>
+            </div>
+            <p className="text-xs text-ink-muted">
+              在企业微信管理后台 → 应用 → 接收消息 → 设置 API 接收：URL 填上面的回调地址，Token 与 EncodingAESKey
+              填下方两项（与后台保持一致）。路径固定为{" "}
+              <code className="rounded bg-ink/5 px-1 py-0.5 font-mono text-[11px]">/api/wecom/callback</code>
+              。
+            </p>
+          </div>
+
+          <div className="mt-4 grid gap-4 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <label htmlFor="notify-callback-token" className="block text-sm font-medium text-ink">
+                回调 Token
+              </label>
+              <input
+                id="notify-callback-token"
+                name="callback_token"
+                type={showCallbackSecrets ? "text" : "password"}
+                autoComplete="new-password"
+                spellCheck={false}
+                placeholder={notify.has_callback_token ? "已配置，留空保持不变" : "企业微信后台设置的 Token（字母数字）"}
+                value={notifyForm.callbackToken}
+                onChange={(event) => updateNotifyForm({ callbackToken: event.target.value })}
+                aria-describedby="notify-callback-token-help"
+                className={inputClass}
+              />
+              <p id="notify-callback-token-help" className="text-xs text-ink-muted">
+                Token 只写不读：保存后不会在任何页面或接口回显，留空表示保持原有值不变。
+              </p>
+            </div>
+            <div className="space-y-1.5">
+              <label htmlFor="notify-callback-aes-key" className="block text-sm font-medium text-ink">
+                回调 EncodingAESKey
+              </label>
+              <input
+                id="notify-callback-aes-key"
+                name="callback_aes_key"
+                type={showCallbackSecrets ? "text" : "password"}
+                autoComplete="new-password"
+                spellCheck={false}
+                placeholder={notify.has_callback_aes_key ? "已配置，留空保持不变" : "43 位 Base64 字符"}
+                value={notifyForm.callbackAesKey}
+                onChange={(event) => updateNotifyForm({ callbackAesKey: event.target.value })}
+                aria-describedby="notify-callback-aes-key-help"
+                className={inputClass}
+              />
+              <p id="notify-callback-aes-key-help" className="text-xs text-ink-muted">
+                必须是 43 位 Base64 字符（A–Z、a–z、0–9、+、/），同样只写不读、留空保持不变。
+              </p>
+            </div>
+          </div>
+
+          {callbackError ? (
+            <div className="mt-3">
+              <InlineError>{callbackError}</InlineError>
+            </div>
+          ) : null}
+
+          <p className="mt-3 text-xs leading-relaxed text-ink-muted">
+            仅处理文本消息，且只接受通知接收人列表里的成员（或 <code className="rounded bg-ink/5 px-1 py-0.5 font-mono text-[11px]">@all</code>
+            ）；只有登录流程正处于「需要短信验证码」时才会提交验证码，直接回复 6 位数字即可（如 123456 / 123456？），其他消息只回复提示或忽略。
+          </p>
         </div>
 
         <div className="mt-5 flex items-start justify-between gap-4 rounded-2xl border border-line bg-surface-raised p-4">
@@ -527,7 +736,11 @@ export function SettingsPage({
 
         <p className="mt-4 text-xs leading-relaxed text-ink-faint">
           登录二维码过期（约 115 秒）后会自动重新生成并再次推送，本次最多连续推送{" "}
-          {notify.max_qr_pushes} 次（最小间隔 {notify.min_interval} 秒）；扫码后如提示短信验证，验证码需在网页上输入（会再推送一条提醒）。
+          {notify.max_qr_pushes} 次（最小间隔 {notify.min_interval} 秒）；扫码后如提示短信验证，
+          {notify.callback_configured
+            ? "可直接在企业微信里回复验证码（也已配置回调），也可打开网页输入"
+            : "验证码需在网页上输入（配置回调后可直接在企业微信里回复）"}
+          （会再推送一条提醒）。
         </p>
       </Card>
 
@@ -806,7 +1019,9 @@ export function SettingsPage({
         <p className="font-medium text-ink">部署提示</p>
         <p className="mt-1">
           端口与数据目录等基础配置通过 docker-compose.yml 的环境变量设置（默认端口 8723，数据目录
-          /app/data）。页面本身没有登录鉴权，请只在可信内网中访问，不要直接暴露到公网。
+          /app/data）。网页已启用登录鉴权；只有{" "}
+          <code className="rounded bg-ink/5 px-1 py-0.5 font-mono text-[11px]">/api/wecom/callback</code>{" "}
+          是公开回调端点（靠签名与加解密校验身份），仍建议配合 HTTPS 反向代理使用。
         </p>
       </div>
     </div>
