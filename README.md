@@ -231,12 +231,12 @@ WeChatIP/
 ├── LICENSE（PolyForm Noncommercial 1.0.0） / README.md / pyproject.toml / uv.lock
 ├── .github/workflows/            # docker-publish.yml（GHCR 构建）/ ci.yml（pytest + 前端 test/build）
 ├── backend/wechatip/             # FastAPI 后端：main api config db session scheduler ip_service
-│                                 #   browser wecom login app_names auth notify version callback wecom_crypto
+│                                 #   browser wecom login app_names auth notify version callback wecom_crypto event_cleanup
 ├── web/                          # React + TypeScript + Vite + Tailwind CSS v4 前端
 │   ├── public/                   # logo.svg / favicon.ico / favicon-32.png / apple-touch-icon.png
 │   └── src/                      # components/ pages/ 及 api.ts hooks.ts 等
 ├── 测试/                         # 测试、假站点/假 API、演示/冒烟脚本与截图
-└── docs/                         # 分文档（本目录）与 superpowers/ 设计文档
+└── docs/                         # 分文档（README 精简后拆出的详细说明、设计说明与界面截图）
 ```
 
 完整目录树与模块说明见 [docs/开发与测试.md](docs/开发与测试.md) 与 [docs/工作原理.md](docs/工作原理.md)。
