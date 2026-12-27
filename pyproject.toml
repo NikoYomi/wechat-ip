@@ -2,7 +2,8 @@
 name = "wechatip"
 version = "0.1.7"
 description = "企业微信可信 IP 自动维护工具"
-license = { text = "MIT" }
+license = "PolyForm-Noncommercial-1.0.0"
+license-files = ["LICENSE"]
 authors = [{ name = "NikoYomi" }]
 requires-python = ">=3.12"
 dependencies = [
@@ -19,7 +20,7 @@ dev = [
 ]
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]

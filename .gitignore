@@ -30,3 +30,6 @@ web/.vite/
 .DS_Store
 .idea/
 .vscode/
+
+# 本地开发技能（第三方技能不纳入公开仓库）
+.claude/

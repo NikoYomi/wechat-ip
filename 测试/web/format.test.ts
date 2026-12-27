@@ -129,14 +129,14 @@ describe("previewAppBatch", () => {
   it("parses mixed separators, ids and urls", () => {
     const raw =
       "1000002, 1000003，1000004、\n" +
-      "https://work.weixin.qq.com/wework_admin/frame#apps/modApiApp/1000002; 2000003\t" +
+      "https://work.weixin.qq.com/wework_admin/frame#apps/modApiApp/1000005; 2000003\t" +
       "modApiApp/3000004";
     expect(previewAppBatch(raw)).toEqual({
       ids: [
         "1000002",
         "1000003",
         "1000004",
-        "1000002",
+        "1000005",
         "2000003",
         "3000004",
       ],

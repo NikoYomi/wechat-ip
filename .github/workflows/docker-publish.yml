@@ -72,7 +72,7 @@ jobs:
           labels: |
             org.opencontainers.image.title=WeChatIP
             org.opencontainers.image.description=企业微信可信 IP 自动维护工具（扫码登录、Cookie 保活、公网 IP 检测与可信 IP 自动更新）
-            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0
 
       - name: Build and push
         uses: docker/build-push-action@v6

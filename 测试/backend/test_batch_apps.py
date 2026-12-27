@@ -47,7 +47,7 @@ class TestParseAppInputs:
             "1000002, "
             f"{URL_PREFIX}1000003，"
             "modApiApp/1000004、"
-            "https://work.weixin.qq.com/wework_admin/frame#apps/modApiApp/1000002?from=nav "
+            "https://work.weixin.qq.com/wework_admin/frame#apps/modApiApp/1000005?from=nav "
             "#apps/2000003"
         )
         parsed = parse_app_inputs(raw)
@@ -55,7 +55,7 @@ class TestParseAppInputs:
             "1000002",
             "1000003",
             "1000004",
-            "1000002",
+            "1000005",
             "2000003",
         ]
         assert parsed.invalid == [] and parsed.duplicates == []
@@ -158,26 +158,26 @@ class TestBatchAppsApi:
         async with make_batch_api(tmp_path) as env:
             await env.client.post("/api/apps", json={"input": "1000002"})
             raw = (
-                "1000002, 1000002，1000002; bad-id、"
+                "1000002, 1000005，1000005; bad-id、"
                 "https://example.com/foo 2000003"
             )
             res = await env.client.post("/api/apps/batch", json={"input": raw})
             assert res.status_code == 200
             data = res.json()
-            assert [a["app_id"] for a in data["added"]] == ["1000002", "2000003"]
-            # 已存在的 1000002 + 输入内重复的第二个 1000002
+            assert [a["app_id"] for a in data["added"]] == ["1000005", "2000003"]
+            # 已存在的 1000002 + 输入内重复的第二个 1000005
             assert len(data["skipped"]) == 2
             reasons = {s["app_id"]: s["reason"] for s in data["skipped"]}
             assert reasons == {
                 "1000002": "已在列表中",
-                "1000002": "输入中重复，已合并",
+                "1000005": "输入中重复，已合并",
             }
             assert [i["input"] for i in data["invalid"]] == ["bad-id", "https://example.com/foo"]
             assert all(i["message"] for i in data["invalid"])
             assert data["summary"] == "成功添加 2 个应用，跳过 2 个重复，2 个无效"
             assert data["counts"] == {"added": 2, "skipped": 2, "invalid": 2}
             listed = [a["app_id"] for a in (await env.client.get("/api/apps")).json()]
-            assert listed == ["1000002", "1000002", "2000003"]
+            assert listed == ["1000002", "1000005", "2000003"]
             # 后台名称获取任务也可能同时记录事件，这里只确认批量添加事件已写入
             events = env.db.list_events(limit=20)
             batch_event = next(

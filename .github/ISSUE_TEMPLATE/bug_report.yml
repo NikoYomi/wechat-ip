@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         感谢反馈！提交前请先确认：
-        - 已阅读 README 的「常见问题」与「待真实环境验证清单」；
+        - 已阅读 README 与 docs/ 中的「常见问题」「待真实环境验证清单」；
         - **不要粘贴 Cookie、应用 Secret、真实公网 IP 等敏感信息**（日志可用 `docker compose logs wechatip` 查看，其中的链接/密钥请自行打码）。
   - type: input
     id: version
