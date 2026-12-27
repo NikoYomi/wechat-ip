@@ -77,13 +77,17 @@ docker compose up -d
 # 然后同样执行 docker compose pull && docker compose up -d
 ```
 
-- 默认镜像：`ghcr.io/nikoyomi/wechat-ip:latest`；拉取慢或访问不了 GHCR 时，可改用镜像源并设置 `WECHATIP_IMAGE`（见[常见问题](#常见问题)），或本地构建：`docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`（需要访问 npm / PyPI / Playwright CDN）。
+- 默认镜像：`ghcr.io/nikoyomi/wechat-ip:latest`；拉取慢或访问不了 GHCR 时，可直接把 `docker-compose.yml` 里的 `image:` 行改成可用的镜像源地址（见[常见问题](#常见问题)），或本地构建：`docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`（需要访问 npm / PyPI / Playwright CDN）。
 - 数据持久化：`./data:/app/data`（SQLite 数据库、登录会话 `session.json` 都在这里，升级/重启不丢）。
 - 首次启动后访问：**`http://<你的服务器或 NAS 地址>:8723`**（端口映射可改 `docker-compose.yml` 的 `ports` 左侧）。
 - 首次登录：默认用户名 **`admin`**、默认密码 **`admin123456`**。
-  - `WECHATIP_USERNAME` 只是**初始用户名**（首次初始化写入数据库；之后可在「设置 → 账号与安全」点「编辑」修改，当前会话保持、旧用户名立即失效）；
-  - 初始密码可在 `docker-compose.yml` 或同目录 `.env` 用 `WECHATIP_PASSWORD` 覆盖（≥ 8 位，仅在首次初始化时生效）；
+  - `WECHATIP_USERNAME` 只是**初始用户名**（首次初始化写入数据库；之后可在「设置 → 账号与安全」点「编辑」修改，当前会话保持、旧用户名立即失效）；需要改初始用户名时，直接在 `docker-compose.yml` 的 `environment:` 下把 `WECHATIP_USERNAME` 的值改掉即可；
+  - 初始密码可在 `docker-compose.yml` 的 `environment:` 下按「变量名: 值」加一行覆盖（≥ 8 位，仅在首次初始化时生效）：
+    ```yaml
+    WECHATIP_PASSWORD: "你的初始密码"
+    ```
   - **首次登录后请立刻到「设置 → 账号与安全」修改默认密码**（会退出其它已登录会话）。
+- **不使用 `.env` 环境配置文件**：Compose 保持简单，需要调整的配置直接写在 `docker-compose.yml` 的 `environment:` 里（按「变量名: 值」一行一项，其余可选变量见[配置项（环境变量）](#配置项环境变量)）。
 - 网页管理面板只应在内网 / Tailscale / VPN 中访问，**不要直接把 8723 映射到公网**（需要公网回调时见第 4 步：推荐用 NPM 面板只放行 `/api/wecom/callback` 这一条路径，另有方案 0 / A / B 可供选择）。
 
 ### 2. 准备企业微信自建应用
@@ -331,11 +335,13 @@ server {
 # 升级到最新版（数据在 ./data，不会丢会话/配置/密码哈希）
 docker compose pull && docker compose up -d
 
-# 固定到某个版本（示例 0.1.5；也可写进同目录 .env 的 WECHATIP_IMAGE）
-WECHATIP_IMAGE=ghcr.io/nikoyomi/wechat-ip:0.1.5 docker compose up -d
+# 固定到某个版本：把 docker-compose.yml 里的 image 行直接改成对应版本，再启动
+#   image: ghcr.io/nikoyomi/wechat-ip:0.1.5
+docker compose up -d
 
-# 回滚到旧版本
-WECHATIP_IMAGE=ghcr.io/nikoyomi/wechat-ip:0.1.4 docker compose up -d
+# 回滚到旧版本：把 image 行改成旧版本号，再启动
+#   image: ghcr.io/nikoyomi/wechat-ip:0.1.4
+docker compose up -d
 
 # 查看日志 / 状态
 docker compose logs -f wechatip
@@ -634,7 +640,7 @@ FastAPI（uvicorn，端口 8723）
 
 > 需要 NAS/服务器上有 Docker 与 Docker Compose v2。
 
-默认 `docker-compose.yml` **只声明 GHCR 镜像、不包含 `build:`**，所以在飞牛 NAS 的 Compose 界面点「构建」/普通 `docker compose up -d` 都只会拉取/使用镜像，不会触发很慢的本地 `docker build`。
+默认 `docker-compose.yml` 是精简版：**只声明 GHCR 镜像、不包含 `build:`**，只带 `TZ`、`WECHATIP_USERNAME`（初始用户名，默认 `admin`）与两个可选回调凭据环境变量，**不使用 `.env` 环境配置文件**；所以在飞牛 NAS 的 Compose 界面点「构建」/普通 `docker compose up -d` 都只会拉取/使用镜像，不会触发很慢的本地 `docker build`。需要改镜像、用户名、密码或其它可选变量时，直接编辑 `docker-compose.yml` 的 `environment:`（按「变量名: 值」一行一项，例如 `WECHATIP_PASSWORD: "你的初始密码"`），完整变量说明见[配置项（环境变量）](#配置项环境变量)。
 
 ```bash
 # 默认用法（推荐）：拉取 GitHub Actions 构建好的 GHCR 镜像并启动
@@ -648,7 +654,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 docker compose logs -f wechatip
 ```
 
-- 镜像：`${WECHATIP_IMAGE:-ghcr.io/nikoyomi/wechat-ip:latest}`，可用环境变量 `WECHATIP_IMAGE` 覆盖（例如国内访问 ghcr.io 慢时可设为 `ghcr.nju.edu.cn/nikoyomi/wechat-ip:latest`，或写进 `.env`）。
+- 镜像：`image: ${WECHATIP_IMAGE:-ghcr.io/nikoyomi/wechat-ip:latest}` 是通用写法（默认直接使用 `ghcr.io/nikoyomi/wechat-ip:latest`）；国内访问 ghcr.io 慢时可把这一行直接改成镜像源地址，例如 `image: ghcr.nju.edu.cn/nikoyomi/wechat-ip:latest`；要固定版本同样直接改这一行（如 `image: ghcr.io/nikoyomi/wechat-ip:0.1.5`）。
 - 本地构建的 `build: .` 放在可选叠加文件 `docker-compose.build.yml`，与基础文件一起使用时仍写入/使用同一个 `image` 标签。
 
 启动后访问：**`http://<NAS_IP>:8723`**
@@ -659,7 +665,7 @@ docker compose logs -f wechatip
 
 首次使用流程：
 
-0. 打开页面 → 先用默认账号 **`admin` / `admin123456`** 登录（可用 `docker-compose.yml` 的 `WECHATIP_PASSWORD` 改初始密码；`WECHATIP_USERNAME` 只作为初始用户名，之后可在「设置 → 账号与安全」编辑）；随后到「设置 → 账号与安全」修改默认密码。
+0. 打开页面 → 先用默认账号 **`admin` / `admin123456`** 登录（需要改初始密码时，在 `docker-compose.yml` 的 `environment:` 下加 `WECHATIP_PASSWORD: "你的密码"`；`WECHATIP_USERNAME` 只作为初始用户名，可在 compose 的 `environment:` 中修改，之后也可在页面「设置 → 账号与安全」编辑）；随后到「设置 → 账号与安全」修改默认密码。
 1. 登录后在总览页 → 点击「扫码登录」→ 用企业微信 App 扫码并在手机上确认（若提示短信验证，在弹窗里输入短信验证码）。
 2. 进入「应用管理」，把自建应用的管理页地址（如 `https://work.weixin.qq.com/wework_admin/frame#/apps/modApiApp/1000002` 或旧的 `#apps/modApiApp/1000002`）或应用 ID（`1000002`）粘贴到输入框 → 「添加应用」。**可一次输入多个**（用逗号/中文逗号/分号/顿号/空格/换行分隔，如 `1000002, 1000003、1000004`），系统逐项规范化并全部添加：重复的自动跳过、无效项逐条提示原因；结果面板会列出已添加/已跳过/无效项。卡片优先显示自动读取到的应用名称；之前已添加但名称为空的应用会在启动/登录成功后自动回填，也可点卡片上的「获取名称 / 重新获取」或列表顶部「获取全部名称」；取不到时卡片显示原因，可点「编辑名称」手动填写。
 3. 回到「总览」：当前公网 IP、来源一致性、上次/下次检测、登录会话心跳一目了然；IP 变化时会在下一次检测自动更新所有已启用应用的可信 IP。也可以点「立即更新可信 IP」手动触发。
@@ -680,10 +686,11 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build  
 
 ## 配置项（环境变量）
 
-均可写在 `docker-compose.yml` 的 `environment` 中；可不写，使用默认值。
+在 `docker-compose.yml` 的 `environment:` 中按需添加（按「变量名: 值」一行一项，例如 `WECHATIP_PASSWORD: "你的初始密码"`、`WECHATIP_PAGE_TIMEOUT: "60"`）；不写即使用默认值，**不需要 `.env` 文件**。
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
+| `WECHATIP_IMAGE` | `ghcr.io/nikoyomi/wechat-ip:latest` | 仅 `docker-compose.yml` 的 `image:` 行使用（`${WECHATIP_IMAGE:-...}` 通用写法）；一般不需要设置，直接改 `image:` 行即可（换镜像源或固定版本） |
 | `WECHATIP_PORT` | `8723` | 容器内监听端口（改端口需同时改 compose 的 ports 映射） |
 | `WECHATIP_DATA_DIR` | `/app/data`（本地开发为 `<项目>/data`） | 数据目录（SQLite + 会话文件） |
 | `WECHATIP_IP_CHECK_INTERVAL` | `180` | 公网 IP 检测间隔（秒，30–3600）；也可在页面「设置」中改 |
@@ -795,7 +802,7 @@ cd web && npx tsc --noEmit
 - **用户名与 IP 变更通知**：用户名保存在 SQLite `kv`（`auth_username`），修改后同步已有会话；不提供免密改用户名之外的操作，改密码仍需当前密码。IP 变更通知只包含旧/新 IP、时间、应用名称/ID 与失败原因（均来自本服务状态，不含 Cookie/Secret/token）。
 - 事件日志与 Python 日志不记录 Cookie/Token；异常消息会截断后再展示。
 - `data/` 与测试临时产物已加入 `.gitignore`，不会被提交。
-- **内置登录鉴权**（v0.1.3 起，替代旧的“无鉴权”状态；v0.1.5 起用户名可在登录后于设置页修改）：除 `/api/health`、`/api/auth/*`、`/api/wecom/callback` 与登录页静态资源外，所有 `/api/*` 均需登录；密码只存 PBKDF2-HMAC-SHA256 加盐哈希，会话 token 只存 SHA-256 哈希，明文密码/token 不落盘、不进日志/事件/接口响应。但它是为**内网自托管**设计的单账号方案：HTTP 部署下 Cookie 不带 Secure（仅检测到 HTTPS 或 `X-Forwarded-Proto=https` 时加 Secure），**仍不要把 8723 端口直接映射到公网**；外网访问请走 HTTPS 反向代理或 VPN，首次登录后立即修改默认密码。全部环境变量在 `docker-compose.yml` 中有注释。
+- **内置登录鉴权**（v0.1.3 起，替代旧的“无鉴权”状态；v0.1.5 起用户名可在登录后于设置页修改）：除 `/api/health`、`/api/auth/*`、`/api/wecom/callback` 与登录页静态资源外，所有 `/api/*` 均需登录；密码只存 PBKDF2-HMAC-SHA256 加盐哈希，会话 token 只存 SHA-256 哈希，明文密码/token 不落盘、不进日志/事件/接口响应。但它是为**内网自托管**设计的单账号方案：HTTP 部署下 Cookie 不带 Secure（仅检测到 HTTPS 或 `X-Forwarded-Proto=https` 时加 Secure），**仍不要把 8723 端口直接映射到公网**；外网访问请走 HTTPS 反向代理或 VPN，首次登录后立即修改默认密码。常用环境变量见[配置项（环境变量）](#配置项环境变量)，按需在 `docker-compose.yml` 的 `environment:` 中添加。
 - 容器内以 root 运行以便 Chromium 与挂载目录（NAS 上常见 root 属主的 `./data`）正常工作；Chromium 以 `--no-sandbox` 无头模式运行，仅访问企业微信管理后台与你配置的 IP 查询源；通知功能会访问 `qyapi.weixin.qq.com`（可配），版本检查会访问 `api.github.com`（可配/可关闭网络）。
 
 ---
@@ -866,7 +873,7 @@ cd web && npx tsc --noEmit
 - **飞牛 NAS 的 Compose「构建」很慢 / 不想本地构建**：默认 `docker-compose.yml` 已不含 `build:`，只拉 GHCR 镜像；需要本地构建时才叠加 `-f docker-compose.build.yml`。
 - **想换端口**：修改 `docker-compose.yml` 中 `ports` 左侧端口即可（如 `"18723:8723"`）。
 - **查看容器日志**：`docker compose logs -f wechatip`（只有运行日志，不含 Cookie/Secret）。
-- **`docker compose pull` 拉不到镜像（unauthorized / denied / 超时）**：GHCR package 首次发布后默认可能是私有的——在 GitHub 仓库的 Packages 设置里把 `wechat-ip` 设为 Public，或在 NAS 上先 `docker login ghcr.io`。国内访问 GHCR 慢或失败时，可在 `.env` / 环境变量设置 `WECHATIP_IMAGE` 指向可用的 GHCR 镜像源（例如 `WECHATIP_IMAGE=ghcr.nju.edu.cn/nikoyomi/wechat-ip:latest`，以镜像源实际路径为准），再 `docker compose pull && docker compose up -d`；也可以本地构建（见下一条）。
+- **`docker compose pull` 拉不到镜像（unauthorized / denied / 超时）**：GHCR package 首次发布后默认可能是私有的——在 GitHub 仓库的 Packages 设置里把 `wechat-ip` 设为 Public，或在 NAS 上先 `docker login ghcr.io`。国内访问 GHCR 慢或失败时，把 `docker-compose.yml` 里的 `image:` 行直接改成可用的 GHCR 镜像源地址（例如 `image: ghcr.nju.edu.cn/nikoyomi/wechat-ip:latest`，以镜像源实际路径为准），再 `docker compose pull && docker compose up -d`；也可以本地构建（见下一条）。
 - **`docker compose build` 很慢或下载失败**：构建需要访问 npm、PyPI 与 Playwright 浏览器 CDN（下载约 100MB 的 headless shell）。网络不佳时优先使用 GHCR 镜像（`docker compose pull`）；必须本地构建时可配置代理/镜像源，或设置 `PLAYWRIGHT_DOWNLOAD_HOST` 指向可用的 Playwright 镜像。
 
 ---
