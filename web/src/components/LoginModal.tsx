@@ -5,7 +5,6 @@ import {
   useState,
   type FormEvent,
   type KeyboardEvent,
-  type ReactNode,
 } from "react";
 
 import { api, errorMessage } from "../api";
@@ -16,26 +15,10 @@ import {
   IconKey,
   IconQrCode,
   IconRefresh,
-  IconShieldCheck,
-  IconSmartphone,
   IconX,
 } from "../icons";
 import type { LoginInfo } from "../types";
 import { Button, IconButton, InlineError, Spinner } from "./ui";
-
-function Step({ n, children }: { n: number; children: ReactNode }) {
-  return (
-    <li className="flex items-center gap-2.5">
-      <span
-        aria-hidden="true"
-        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-brand text-[11px] font-semibold text-white"
-      >
-        {n}
-      </span>
-      <span className="flex items-center gap-1.5">{children}</span>
-    </li>
-  );
-}
 
 export function LoginModal({
   open,
@@ -251,7 +234,7 @@ export function LoginModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-0 backdrop-blur-sm sm:items-center sm:p-6"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/65 p-0 backdrop-blur-sm sm:items-center sm:p-6"
       onClick={(event) => {
         if (event.target === event.currentTarget) requestClose();
       }}
@@ -263,50 +246,40 @@ export function LoginModal({
         aria-labelledby="login-modal-title"
         tabIndex={-1}
         onKeyDown={handleDialogKeyDown}
-        className="relative max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-t-3xl border border-line bg-surface shadow-2xl outline-none sm:rounded-3xl"
+        className="relative max-h-[92dvh] w-full max-w-[420px] overflow-y-auto rounded-t-2xl border border-line bg-surface shadow-[var(--shadow-pop)] outline-none sm:rounded-2xl"
       >
-        <div className="flex items-start justify-between gap-4 border-b border-line px-6 py-5">
-          <div className="flex items-start gap-3">
-            <img
-              src="/logo.svg"
-              alt=""
-              aria-hidden="true"
-              className="h-10 w-10 shrink-0 rounded-2xl"
-            />
-            <div className="space-y-0.5">
-              <h2 id="login-modal-title" className="text-base font-semibold tracking-tight text-ink">
-                扫码登录企业微信后台
-              </h2>
-              <p className="text-xs text-ink-muted">登录一次后自动保活，并同步可信 IP</p>
-            </div>
+        <div className="flex items-center justify-between gap-4 px-6 py-4">
+          <div className="flex items-center gap-3">
+            <img src="/logo.svg" alt="" aria-hidden="true" className="h-8 w-8 shrink-0 rounded-[0.65rem]" />
+            <h2 id="login-modal-title" className="text-base font-semibold tracking-tight text-ink">
+              扫码登录企业微信后台
+            </h2>
           </div>
-          <IconButton label="关闭登录窗口" onClick={requestClose} className="-mr-2 -mt-2">
+          <IconButton label="关闭登录窗口" onClick={requestClose} className="-mr-2">
             <IconX className="h-5 w-5" />
           </IconButton>
         </div>
 
-        <div className="px-6 py-6">
+        <div className="px-6 pb-7 pt-2">
           {state === "success" ? (
             <div
               role="status"
               aria-live="polite"
-              className="flex flex-col items-center gap-3 py-8 text-center"
+              className="flex flex-col items-center gap-3 py-10 text-center"
             >
-              <div className="flex h-14 w-14 items-center justify-center rounded-full border border-ok/30 bg-ok/10 text-ok">
-                <IconCheckCircle className="h-7 w-7" />
-              </div>
+              <IconCheckCircle className="h-12 w-12 text-ok" />
               <p className="text-base font-semibold text-ink">登录成功</p>
               <p className="text-sm text-ink-muted">
                 会话已保存并开始保活，正在自动检测并同步可信 IP。
               </p>
             </div>
           ) : state === "need_captcha" ? (
-            <form onSubmit={handleCaptcha} className="space-y-4" noValidate>
-              <div className="flex items-start gap-3 rounded-2xl border border-info/25 bg-info/10 p-4">
+            <form onSubmit={handleCaptcha} className="space-y-5" noValidate>
+              <div className="flex items-start gap-3">
                 <IconKey className="mt-0.5 h-5 w-5 shrink-0 text-info" />
-                <div className="space-y-0.5 text-sm">
-                  <p className="font-medium text-ink">需要短信验证码</p>
-                  <p className="text-ink-muted">
+                <div className="space-y-1">
+                  <p className="text-sm font-semibold text-ink">需要短信验证码</p>
+                  <p className="text-sm text-ink-muted">
                     {activeLogin?.message &&
                     !activeLogin.message.includes("需要短信验证") &&
                     !activeLogin.message.includes("未通过")
@@ -316,7 +289,7 @@ export function LoginModal({
                 </div>
               </div>
               <div className="space-y-1.5">
-                <label htmlFor="captcha-code" className="block text-sm font-medium text-ink">
+                <label htmlFor="captcha-code" className="block text-xs font-medium text-ink-muted">
                   短信验证码
                 </label>
                 <input
@@ -334,13 +307,9 @@ export function LoginModal({
                     setCode(event.target.value.replace(/\D/g, ""));
                     setCaptchaError(null);
                   }}
-                  aria-describedby="captcha-help"
                   aria-invalid={captchaError ? true : undefined}
-                  className="focus-ring h-12 w-full rounded-xl border border-line bg-surface-raised px-3.5 text-base tracking-[0.3em] text-ink placeholder:tracking-normal placeholder:text-ink-faint"
+                  className="input h-12 text-base tracking-[0.3em] placeholder:tracking-normal"
                 />
-                <p id="captcha-help" className="text-xs text-ink-muted">
-                  打开手机短信，找到企业微信发来的验证码并输入。
-                </p>
                 {captchaError ? <InlineError>{captchaError}</InlineError> : null}
               </div>
               <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
@@ -358,10 +327,8 @@ export function LoginModal({
               </div>
             </form>
           ) : state === "expired" ? (
-            <div className="flex flex-col items-center gap-4 py-6 text-center">
-              <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-warn/30 bg-warn/10 text-warn">
-                <IconQrCode className="h-6 w-6" />
-              </div>
+            <div className="flex flex-col items-center gap-4 py-8 text-center">
+              <IconQrCode className="h-11 w-11 text-warn" />
               <div className="space-y-1">
                 <p className="text-base font-semibold text-ink">二维码已过期</p>
                 <p className="text-sm text-ink-muted">请刷新二维码后，使用企业微信重新扫码。</p>
@@ -376,10 +343,8 @@ export function LoginModal({
               </Button>
             </div>
           ) : state === "error" || (startError && !showQr && !showInitialLoading) ? (
-            <div className="flex flex-col items-center gap-4 py-6 text-center">
-              <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-danger/30 bg-danger/10 text-danger">
-                <IconAlertTriangle className="h-6 w-6" />
-              </div>
+            <div className="flex flex-col items-center gap-4 py-8 text-center">
+              <IconAlertTriangle className="h-11 w-11 text-danger" />
               <div className="space-y-1">
                 <p className="text-base font-semibold text-ink">登录流程出错</p>
                 <p className="text-sm text-ink-muted [overflow-wrap:anywhere]">
@@ -396,17 +361,17 @@ export function LoginModal({
               </Button>
             </div>
           ) : showQr && activeLogin?.qr_image ? (
-            <div className="flex flex-col items-center gap-4">
-              <div className="rounded-2xl bg-white p-3 shadow-inner">
+            <div className="flex flex-col items-center gap-5">
+              <div className="rounded-xl bg-white p-3">
                 <img
                   src={activeLogin.qr_image}
                   alt="企业微信管理后台登录二维码，请使用企业微信扫码"
                   width={208}
                   height={208}
-                  className="h-52 w-52 rounded-lg"
+                  className="h-52 w-52 rounded-md"
                 />
               </div>
-              <div className="w-full space-y-1.5">
+              <div className="w-full space-y-2">
                 <div
                   className="h-1.5 w-full overflow-hidden rounded-full bg-ink/10"
                   role="progressbar"
@@ -425,21 +390,8 @@ export function LoginModal({
                   <span>{progress.remaining <= 15 ? "即将过期，请尽快扫码" : "扫码后在手机上确认"}</span>
                 </div>
               </div>
-              <ol className="w-full space-y-2 rounded-2xl border border-line bg-surface-raised p-4 text-sm text-ink-muted">
-                <Step n={1}>
-                  <IconSmartphone className="h-4 w-4 shrink-0" />
-                  打开手机上的企业微信 App
-                </Step>
-                <Step n={2}>
-                  <IconQrCode className="h-4 w-4 shrink-0" />
-                  点击右上角 + 号，选择「扫一扫」
-                </Step>
-                <Step n={3}>
-                  <IconShieldCheck className="h-4 w-4 shrink-0" />
-                  扫描上方二维码，并在手机上确认
-                </Step>
-              </ol>
-              <div className="flex w-full items-center justify-between gap-3">
+              <p className="text-sm text-ink-muted">打开企业微信「扫一扫」扫描二维码</p>
+              <div className="flex w-full justify-center">
                 <Button
                   variant="ghost"
                   size="sm"
@@ -449,11 +401,10 @@ export function LoginModal({
                 >
                   刷新二维码
                 </Button>
-                <span className="text-xs text-ink-faint">会话仅保存在服务端</span>
               </div>
             </div>
           ) : (
-            <div className="flex flex-col items-center gap-3 py-10 text-center">
+            <div className="flex flex-col items-center gap-3 py-12 text-center">
               <Spinner className="h-6 w-6 text-ink-muted" />
               <p className="text-sm text-ink-muted">正在获取登录二维码…</p>
               {startError ? (
@@ -467,10 +418,6 @@ export function LoginModal({
             </div>
           )}
         </div>
-
-        <p className="border-t border-line px-6 py-3 text-center text-xs text-ink-faint">
-          Cookie 只保存在服务端数据目录，不会显示在页面或日志中。
-        </p>
       </div>
     </div>
   );

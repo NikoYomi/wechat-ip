@@ -1,6 +1,10 @@
 import type {
   AppBatchResult,
   AppRecord,
+  EventCleanupInfo,
+  EventCleanupRunResult,
+  EventCleanupScope,
+  EventCleanupSettings,
   EventRecord,
   IpCheckResult,
   LoginInfo,
@@ -187,6 +191,11 @@ export const api = {
   loginCancel: () => request<LoginInfo>("/login/cancel", { method: "POST" }),
   logout: () => request<{ ok: boolean; message: string }>("/logout", { method: "POST" }),
   events: (limit = 100) => request<EventRecord[]>(`/events?limit=${limit}`),
+  eventCleanupInfo: () => request<EventCleanupInfo>("/events/cleanup"),
+  cleanupEvents: (scope: EventCleanupScope) =>
+    request<EventCleanupRunResult>("/events/cleanup", { method: "POST", body: { scope } }),
+  updateEventCleanup: (patch: Partial<EventCleanupSettings>) =>
+    request<EventCleanupInfo>("/events/cleanup", { method: "PATCH", body: patch }),
   updateSettings: (patch: SettingsPatch) =>
     request<SettingsInfo>("/settings", { method: "PATCH", body: patch }),
   testNotify: () => request<NotifyTestResult>("/settings/notify/test", { method: "POST" }),

@@ -24,7 +24,7 @@ function tabFromHash(): TabId | null {
 
 function Splash({ error, onRetry }: { error?: string | null; onRetry?: () => void }) {
   return (
-    <div className="flex min-h-dvh flex-col items-center justify-center gap-4 bg-bg px-6 text-center">
+    <div className="flex min-h-dvh flex-col items-center justify-center gap-5 bg-bg px-6 text-center">
       <img src="/logo.svg" alt="" aria-hidden="true" className="h-12 w-12 rounded-2xl" />
       {error ? (
         <div className="space-y-3">
@@ -37,7 +37,7 @@ function Splash({ error, onRetry }: { error?: string | null; onRetry?: () => voi
         </div>
       ) : (
         <div className="flex items-center gap-2 text-sm text-ink-muted">
-          <Spinner />
+          <Spinner className="h-4 w-4" />
           正在连接 WeChatIP 服务…
         </div>
       )}
@@ -344,7 +344,7 @@ function AuthedApp({
       {statusError ? (
         <div
           role="alert"
-          className="mb-4 rounded-xl border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger [overflow-wrap:anywhere]"
+          className="mb-6 rounded-lg bg-danger/10 px-4 py-3 text-sm text-danger [overflow-wrap:anywhere]"
         >
           无法连接服务：{statusError}（当前显示的是上次获取的数据）
         </div>

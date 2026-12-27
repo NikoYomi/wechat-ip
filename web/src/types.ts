@@ -106,6 +106,27 @@ export interface EventRecord {
   message: string;
 }
 
+export type EventCleanupScope = "all" | "done";
+
+export interface EventCleanupSettings {
+  enabled: boolean;
+  interval_days: number;
+  scope: EventCleanupScope;
+}
+
+export interface EventCleanupInfo {
+  settings: EventCleanupSettings;
+  counts: { all: number; done: number };
+  next_cleanup_at: number | null;
+}
+
+export interface EventCleanupRunResult extends EventCleanupInfo {
+  ok: boolean;
+  deleted: number;
+  scope: EventCleanupScope;
+  message: string;
+}
+
 export interface AppBatchSkipped {
   input: string;
   app_id: string;

@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 
 import { api, errorMessage, type NotifyTestResult, type SettingsPatch } from "../api";
 import { useToast } from "../components/Toast";
-import { Button, Card, InlineError, PageHeader, StatusPill, Toggle, type Tone } from "../components/ui";
+import { Button, InlineError, PageHeader, StatusPill, Toggle, type Tone } from "../components/ui";
 import { validatePasswordChange, validateUsername } from "../authValidation";
 import { formatDateTime } from "../format";
 import { buildCallbackUrl, validateCallbackInputs } from "../notifyValidation";
@@ -110,6 +110,48 @@ function notifyStatusMeta(notify: NotifySettingsInfo): {
     return { label: "已配置，未启用", tone: "neutral", icon: <IconInfo className="h-3.5 w-3.5" /> };
   }
   return { label: "未配置", tone: "neutral", icon: <IconInfo className="h-3.5 w-3.5" /> };
+}
+
+function SwitchRow({
+  title,
+  checked,
+  onChange,
+  label,
+  disabled,
+}: {
+  title: string;
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label: string;
+  disabled?: boolean;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-4 py-3">
+      <p className="text-sm font-medium text-ink">{title}</p>
+      <Toggle checked={checked} onChange={onChange} label={label} disabled={disabled} />
+    </div>
+  );
+}
+
+function Field({
+  label,
+  htmlFor,
+  children,
+  className = "",
+}: {
+  label: string;
+  htmlFor: string;
+  children: ReactNode;
+  className?: string;
+}) {
+  return (
+    <div className={`space-y-1.5 ${className}`}>
+      <label htmlFor={htmlFor} className="block text-xs font-medium text-ink-muted">
+        {label}
+      </label>
+      {children}
+    </div>
+  );
 }
 
 export function SettingsPage({
@@ -359,10 +401,6 @@ export function SettingsPage({
     }
   };
 
-  const selectClass =
-    "focus-ring h-11 w-full cursor-pointer rounded-xl border border-line bg-surface-raised px-3 pr-8 text-sm text-ink";
-  const inputClass =
-    "focus-ring h-11 w-full rounded-xl border border-line bg-surface-raised px-3.5 text-sm text-ink placeholder:text-ink-faint";
   const notifyBadge = notifyStatusMeta(notify);
   const callbackUrl = buildCallbackUrl("", window.location.origin);
 
@@ -398,7 +436,10 @@ export function SettingsPage({
   };
 
   const saveBar = (
-    <div className="flex flex-wrap items-center gap-3">
+    <div className="flex flex-wrap items-center justify-end gap-3">
+      <span className="text-xs text-ink-muted" role="status" aria-live="polite">
+        {dirty ? "有未保存的修改" : "当前设置已生效"}
+      </span>
       <Button
         variant={dirty ? "primary" : "secondary"}
         onClick={handleSave}
@@ -408,50 +449,17 @@ export function SettingsPage({
       >
         保存设置
       </Button>
-      <span className="text-xs text-ink-muted" role="status" aria-live="polite">
-        {dirty ? "有未保存的修改" : "当前设置已生效"}
-      </span>
-    </div>
-  );
-
-  const notifySwitches = (
-    <div className="grid gap-4 sm:grid-cols-2">
-      <div className="flex items-start justify-between gap-4 rounded-2xl border border-line bg-surface-raised p-4">
-        <div className="space-y-0.5">
-          <p className="text-sm font-medium text-ink">启用/关闭微信通知</p>
-        </div>
-        <Toggle
-          checked={notifyForm.enabled}
-          onChange={(next) => updateNotifyForm({ enabled: next })}
-          label="启用/关闭微信通知"
-          disabled={saving}
-        />
-      </div>
-      <div className="flex items-start justify-between gap-4 rounded-2xl border border-line bg-surface-raised p-4">
-        <div className="space-y-0.5">
-          <p className="text-sm font-medium text-ink">开启更新IP通知</p>
-        </div>
-        <Toggle
-          checked={notifyForm.notifyOnIpUpdate}
-          onChange={(next) => updateNotifyForm({ notifyOnIpUpdate: next })}
-          label="开启更新IP通知"
-          disabled={saving}
-        />
-      </div>
     </div>
   );
 
   return (
-    <div className="space-y-6">
-      <PageHeader
-        title="设置"
-        description="调整账号、IP 检测、Cookie 保活与企业微信通知，修改后立即生效并持久化保存"
-      />
+    <div>
+      <PageHeader title="设置" />
 
       <div
         role="tablist"
         aria-label="设置分类"
-        className="flex gap-1 overflow-x-auto rounded-2xl border border-line bg-surface/60 p-1.5"
+        className="flex gap-4 overflow-x-auto border-b border-line sm:gap-6"
       >
         {TABS.map((item) => {
           const selected = activeTab === item.id;
@@ -462,10 +470,10 @@ export function SettingsPage({
               role="tab"
               aria-selected={selected}
               onClick={() => setActiveTab(item.id)}
-              className={`focus-ring inline-flex h-10 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-xl px-3.5 text-sm font-medium transition-colors ${
+              className={`focus-ring -mb-px h-11 shrink-0 cursor-pointer whitespace-nowrap border-b-2 px-0.5 text-[13px] font-medium transition-colors sm:text-sm ${
                 selected
-                  ? "bg-accent text-accent-ink shadow-sm"
-                  : "text-ink-muted hover:bg-ink/5 hover:text-ink"
+                  ? "border-accent text-ink"
+                  : "border-transparent text-ink-muted hover:text-ink"
               }`}
             >
               {item.label}
@@ -474,23 +482,23 @@ export function SettingsPage({
         })}
       </div>
 
-      {activeTab === "account" ? (
-        <Card className="p-5 sm:p-6">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight text-ink">
-                <IconUser className="h-4 w-4 text-ink-muted" />
-                账号与安全
-              </h2>
-            </div>
-          </div>
+      <div className="mt-7">
+        {activeTab === "account" ? (
+          <section aria-label="账号与安全">
+            <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight text-ink">
+              <IconUser className="h-4 w-4 text-ink-muted" />
+              账号与安全
+            </h2>
 
-          <div className="mt-5 grid gap-4 sm:grid-cols-2">
-            <div className="space-y-2">
-              <p className="block text-sm font-medium text-ink">当前用户名</p>
-              {editingUsername ? (
-                <form onSubmit={handleUsernameSubmit} className="space-y-2" noValidate>
-                  <div className="flex flex-col gap-2 sm:flex-row">
+            <div className="mt-4 divide-y divide-line border-y border-line">
+              <div className="flex flex-col gap-2 py-4 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
+                <p className="text-sm font-medium text-ink">当前用户名</p>
+                {editingUsername ? (
+                  <form
+                    onSubmit={handleUsernameSubmit}
+                    className="w-full space-y-2 sm:w-[22rem]"
+                    noValidate
+                  >
                     <input
                       id="account-username"
                       name="username"
@@ -503,18 +511,9 @@ export function SettingsPage({
                         setUsernameError(null);
                       }}
                       aria-label="新用户名"
-                      className={inputClass}
+                      className="input"
                     />
-                    <div className="flex shrink-0 items-center gap-2">
-                      <Button
-                        type="submit"
-                        variant="primary"
-                        size="sm"
-                        loading={usernameSaving}
-                        disabled={usernameSaving}
-                      >
-                        保存用户名
-                      </Button>
+                    <div className="flex flex-wrap items-center justify-end gap-1.5">
                       <Button
                         type="button"
                         variant="ghost"
@@ -528,190 +527,186 @@ export function SettingsPage({
                       >
                         取消
                       </Button>
+                      <Button
+                        type="submit"
+                        variant="primary"
+                        size="sm"
+                        loading={usernameSaving}
+                        disabled={usernameSaving}
+                      >
+                        保存用户名
+                      </Button>
                     </div>
+                    {usernameError ? <InlineError>{usernameError}</InlineError> : null}
+                  </form>
+                ) : (
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-sm font-medium text-ink">{username}</span>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => {
+                        setUsernameInput(username);
+                        setUsernameError(null);
+                        setEditingUsername(true);
+                      }}
+                      icon={<IconShieldCheck className="h-4 w-4" />}
+                    >
+                      编辑
+                    </Button>
                   </div>
-                  {usernameError ? <InlineError>{usernameError}</InlineError> : null}
-                </form>
-              ) : (
-                <div className="flex items-center gap-2">
-                  <div className="flex h-11 min-w-0 flex-1 items-center gap-2 rounded-xl border border-line bg-surface-raised px-3.5 text-sm text-ink">
-                    <IconUser className="h-4 w-4 shrink-0 text-ink-muted" />
-                    <span className="truncate font-medium">{username}</span>
-                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-col gap-2 py-4 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
+                <p className="text-sm font-medium text-ink">登录操作</p>
+                <div className="flex flex-wrap items-center gap-2">
                   <Button
                     variant="secondary"
                     size="sm"
                     onClick={() => {
-                      setUsernameInput(username);
-                      setUsernameError(null);
-                      setEditingUsername(true);
+                      setPwOpen((prev) => !prev);
+                      setPwError(null);
+                      setPwSuccess(null);
                     }}
-                    icon={<IconShieldCheck className="h-4 w-4" />}
+                    icon={<IconLock className="h-4 w-4" />}
                   >
-                    编辑
+                    {pwOpen ? "收起修改密码" : "修改密码"}
+                  </Button>
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    onClick={onLogoutAuth}
+                    icon={<IconLogOut className="h-4 w-4" />}
+                  >
+                    退出当前登录
                   </Button>
                 </div>
-              )}
-            </div>
-            <div className="space-y-2">
-              <p className="block text-sm font-medium text-ink">登录操作</p>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  variant="secondary"
-                  onClick={() => {
-                    setPwOpen((prev) => !prev);
-                    setPwError(null);
-                    setPwSuccess(null);
-                  }}
-                  icon={<IconLock className="h-4 w-4" />}
-                >
-                  {pwOpen ? "收起修改密码" : "修改密码"}
-                </Button>
-                <Button
-                  variant="danger"
-                  onClick={onLogoutAuth}
-                  icon={<IconLogOut className="h-4 w-4" />}
-                >
-                  退出当前登录
-                </Button>
               </div>
             </div>
-          </div>
 
-          {pwOpen ? (
-            <form
-              onSubmit={handlePasswordSubmit}
-              className="mt-5 space-y-3 border-t border-line pt-5"
-              noValidate
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="flex items-center gap-2 text-sm font-semibold text-ink">
-                  <IconLock className="h-4 w-4 text-ink-muted" />
-                  修改登录密码
-                </h3>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowNewPassword((prev) => !prev);
-                    setPwError(null);
-                    setPwSuccess(null);
-                  }}
-                  aria-label={showNewPassword ? "隐藏新密码" : "显示新密码"}
-                  aria-pressed={showNewPassword}
-                  className="focus-ring inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs text-ink-muted transition-colors hover:bg-ink/5 hover:text-ink"
-                >
-                  {showNewPassword ? (
-                    <IconEyeOff className="h-4 w-4" />
-                  ) : (
-                    <IconEye className="h-4 w-4" />
-                  )}
-                  {showNewPassword ? "隐藏密码" : "显示密码"}
-                </button>
-              </div>
-              <div className="grid gap-4 sm:grid-cols-3">
-                <div className="space-y-1.5">
-                  <label htmlFor="pw-current" className="block text-sm font-medium text-ink">
-                    当前密码
-                  </label>
-                  <input
-                    id="pw-current"
-                    name="current_password"
-                    type={showNewPassword ? "text" : "password"}
-                    autoComplete="current-password"
-                    spellCheck={false}
-                    placeholder="请输入当前密码"
-                    value={pwCurrent}
-                    onChange={(event) => {
-                      setPwCurrent(event.target.value);
+            {pwOpen ? (
+              <form onSubmit={handlePasswordSubmit} className="space-y-4 border-b border-line py-5" noValidate>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="flex items-center gap-2 text-sm font-semibold text-ink">
+                    <IconLock className="h-4 w-4 text-ink-muted" />
+                    修改登录密码
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowNewPassword((prev) => !prev);
                       setPwError(null);
                       setPwSuccess(null);
                     }}
-                    className={inputClass}
-                  />
+                    aria-label={showNewPassword ? "隐藏新密码" : "显示新密码"}
+                    aria-pressed={showNewPassword}
+                    className="focus-ring inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs text-ink-muted transition-colors hover:bg-ink/6 hover:text-ink"
+                  >
+                    {showNewPassword ? (
+                      <IconEyeOff className="h-4 w-4" />
+                    ) : (
+                      <IconEye className="h-4 w-4" />
+                    )}
+                    {showNewPassword ? "隐藏密码" : "显示密码"}
+                  </button>
                 </div>
-                <div className="space-y-1.5">
-                  <label htmlFor="pw-new" className="block text-sm font-medium text-ink">
-                    新密码
-                  </label>
-                  <input
-                    id="pw-new"
-                    name="new_password"
-                    type={showNewPassword ? "text" : "password"}
-                    autoComplete="new-password"
-                    spellCheck={false}
-                    placeholder="至少 8 位"
-                    value={pwNew}
-                    onChange={(event) => {
-                      setPwNew(event.target.value);
-                      setPwError(null);
-                      setPwSuccess(null);
-                    }}
-                    className={inputClass}
-                  />
+                <div className="grid gap-4 sm:grid-cols-3">
+                  <Field label="当前密码" htmlFor="pw-current">
+                    <input
+                      id="pw-current"
+                      name="current_password"
+                      type={showNewPassword ? "text" : "password"}
+                      autoComplete="current-password"
+                      spellCheck={false}
+                      placeholder="请输入当前密码"
+                      value={pwCurrent}
+                      onChange={(event) => {
+                        setPwCurrent(event.target.value);
+                        setPwError(null);
+                        setPwSuccess(null);
+                      }}
+                      className="input"
+                    />
+                  </Field>
+                  <Field label="新密码" htmlFor="pw-new">
+                    <input
+                      id="pw-new"
+                      name="new_password"
+                      type={showNewPassword ? "text" : "password"}
+                      autoComplete="new-password"
+                      spellCheck={false}
+                      placeholder="至少 8 位"
+                      value={pwNew}
+                      onChange={(event) => {
+                        setPwNew(event.target.value);
+                        setPwError(null);
+                        setPwSuccess(null);
+                      }}
+                      className="input"
+                    />
+                  </Field>
+                  <Field label="确认新密码" htmlFor="pw-confirm">
+                    <input
+                      id="pw-confirm"
+                      name="confirm_password"
+                      type={showNewPassword ? "text" : "password"}
+                      autoComplete="new-password"
+                      spellCheck={false}
+                      placeholder="再次输入新密码"
+                      value={pwConfirm}
+                      onChange={(event) => {
+                        setPwConfirm(event.target.value);
+                        setPwError(null);
+                        setPwSuccess(null);
+                      }}
+                      className="input"
+                    />
+                  </Field>
                 </div>
-                <div className="space-y-1.5">
-                  <label htmlFor="pw-confirm" className="block text-sm font-medium text-ink">
-                    确认新密码
-                  </label>
-                  <input
-                    id="pw-confirm"
-                    name="confirm_password"
-                    type={showNewPassword ? "text" : "password"}
-                    autoComplete="new-password"
-                    spellCheck={false}
-                    placeholder="再次输入新密码"
-                    value={pwConfirm}
-                    onChange={(event) => {
-                      setPwConfirm(event.target.value);
-                      setPwError(null);
-                      setPwSuccess(null);
-                    }}
-                    className={inputClass}
-                  />
+                {pwError ? <InlineError>{pwError}</InlineError> : null}
+                {pwSuccess ? (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="flex items-start gap-2 rounded-lg bg-ok/10 px-3 py-2 text-sm text-ok"
+                  >
+                    <IconCheckCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span className="[overflow-wrap:anywhere]">{pwSuccess}</span>
+                  </div>
+                ) : null}
+                <div className="flex justify-end">
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    loading={pwSaving}
+                    disabled={pwSaving || (!pwCurrent && !pwNew && !pwConfirm)}
+                    icon={<IconLock className="h-4 w-4" />}
+                  >
+                    保存新密码
+                  </Button>
                 </div>
-              </div>
-              {pwError ? <InlineError>{pwError}</InlineError> : null}
-              {pwSuccess ? (
-                <div
-                  role="status"
-                  aria-live="polite"
-                  className="flex items-start gap-2 rounded-xl border border-ok/30 bg-ok/10 px-3 py-2 text-sm text-ok"
-                >
-                  <IconCheckCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                  <span className="[overflow-wrap:anywhere]">{pwSuccess}</span>
-                </div>
-              ) : null}
-              <Button
-                type="submit"
-                variant="secondary"
-                loading={pwSaving}
-                disabled={pwSaving || (!pwCurrent && !pwNew && !pwConfirm)}
-                icon={<IconLock className="h-4 w-4" />}
-              >
-                保存新密码
-              </Button>
-            </form>
-          ) : null}
-        </Card>
-      ) : null}
+              </form>
+            ) : null}
+          </section>
+        ) : null}
 
-      {activeTab === "ip" ? (
-        <>
-          <Card className="p-5 sm:p-6">
+        {activeTab === "ip" ? (
+          <section aria-label="IP 检测与更新">
             <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight text-ink">
               <IconClock className="h-4 w-4 text-ink-muted" />
               IP 检测与更新
             </h2>
-            <div className="mt-5 grid gap-4 md:grid-cols-3 md:items-start">
-              <div className="space-y-1.5">
-                <label htmlFor="ip-interval" className="block text-sm font-medium text-ink">
+            <div className="mt-4 divide-y divide-line border-y border-line">
+              <div className="flex flex-col gap-2 py-4 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
+                <label htmlFor="ip-interval" className="text-sm font-medium text-ink">
                   IP 检测间隔
                 </label>
                 <select
                   id="ip-interval"
                   value={ipInterval}
                   onChange={(event) => setIpInterval(Number(event.target.value))}
-                  className={selectClass}
+                  className="input cursor-pointer sm:w-[18rem]"
                 >
                   {withCurrent(IP_OPTIONS, ipInterval).map((option) => (
                     <option key={option.value} value={option.value}>
@@ -719,17 +714,16 @@ export function SettingsPage({
                     </option>
                   ))}
                 </select>
-                <p className="text-xs text-ink-muted">定期查询本机公网出口 IP 并交叉验证。</p>
               </div>
-              <div className="space-y-1.5">
-                <label htmlFor="keepalive-interval" className="block text-sm font-medium text-ink">
+              <div className="flex flex-col gap-2 py-4 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
+                <label htmlFor="keepalive-interval" className="text-sm font-medium text-ink">
                   Cookie 保活间隔
                 </label>
                 <select
                   id="keepalive-interval"
                   value={keepaliveInterval}
                   onChange={(event) => setKeepaliveInterval(Number(event.target.value))}
-                  className={selectClass}
+                  className="input cursor-pointer sm:w-[18rem]"
                 >
                   {withCurrent(KEEPALIVE_OPTIONS, keepaliveInterval).map((option) => (
                     <option key={option.value} value={option.value}>
@@ -738,37 +732,25 @@ export function SettingsPage({
                   ))}
                 </select>
               </div>
-              <div className="space-y-1.5">
-                <p className="block text-sm font-medium text-ink">自动更新可信 IP</p>
-                <div className="flex h-11 items-center justify-between gap-3 rounded-xl border border-line bg-surface-raised px-3.5">
-                  <span className="text-sm text-ink">自动更新可信 IP</span>
-                  <Toggle
-                    checked={autoUpdate}
-                    onChange={setAutoUpdate}
-                    label="自动更新可信 IP"
-                    disabled={saving}
-                  />
-                </div>
-              </div>
+              <SwitchRow
+                title="自动更新可信 IP"
+                checked={autoUpdate}
+                onChange={setAutoUpdate}
+                label="自动更新可信 IP"
+                disabled={saving}
+              />
             </div>
-          </Card>
-          {saveBar}
-        </>
-      ) : null}
+            <div className="mt-6">{saveBar}</div>
+          </section>
+        ) : null}
 
-      {activeTab === "notify" ? (
-        <>
-          <Card className="p-5 sm:p-6">
+        {activeTab === "notify" ? (
+          <section aria-label="企业微信通知" className="space-y-6">
             <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="min-w-0">
-                <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight text-ink">
-                  <IconBell className="h-4 w-4 text-ink-muted" />
-                  企业微信通知
-                </h2>
-                <p className="mt-1 max-w-2xl text-xs text-ink-muted">
-                  检测到未登录或 Cookie 失效时，自动通过企业微信自建应用消息把登录二维码推送给你，直接在微信里扫码即可重新登录，无需自己打开网页。
-                </p>
-              </div>
+              <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight text-ink">
+                <IconBell className="h-4 w-4 text-ink-muted" />
+                企业微信通知
+              </h2>
               <div className="flex flex-wrap items-center gap-2">
                 <StatusPill tone={notifyBadge.tone} icon={notifyBadge.icon}>
                   {notifyBadge.label}
@@ -788,9 +770,25 @@ export function SettingsPage({
               </div>
             </div>
 
+            <div className="divide-y divide-line border-y border-line">
+              <SwitchRow
+                title="启用/关闭微信通知"
+                checked={notifyForm.enabled}
+                onChange={(next) => updateNotifyForm({ enabled: next })}
+                label="启用/关闭微信通知"
+                disabled={saving}
+              />
+              <SwitchRow
+                title="开启更新IP通知"
+                checked={notifyForm.notifyOnIpUpdate}
+                onChange={(next) => updateNotifyForm({ notifyOnIpUpdate: next })}
+                label="开启更新IP通知"
+                disabled={saving}
+              />
+            </div>
+
             {notifyCollapsed ? (
-              <div className="mt-5 space-y-4">
-                {notifySwitches}
+              <div className="flex justify-end">
                 <Button
                   variant="secondary"
                   onClick={() => setNotifyExpanded(true)}
@@ -800,61 +798,43 @@ export function SettingsPage({
                 </Button>
               </div>
             ) : (
-              <>
-                <div className="mt-5 space-y-4">
-                  {notifySwitches}
-                  {notify.enabled && notify.configured ? (
-                    <div>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => setNotifyExpanded(false)}
-                      >
-                        收起配置
-                      </Button>
-                    </div>
-                  ) : null}
-                </div>
+              <div className="space-y-6">
+                {notify.enabled && notify.configured ? (
+                  <div className="flex justify-end">
+                    <Button variant="ghost" size="sm" onClick={() => setNotifyExpanded(false)}>
+                      收起配置
+                    </Button>
+                  </div>
+                ) : null}
 
-                <div className="mt-5 grid gap-4 sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <label htmlFor="notify-corpid" className="block text-sm font-medium text-ink">
-                      企业ID（corpid）
-                    </label>
+                <div className="grid gap-x-6 gap-y-5 sm:grid-cols-2">
+                  <Field label="企业ID（corpid）" htmlFor="notify-corpid">
                     <input
                       id="notify-corpid"
                       name="corpid"
                       type="text"
                       autoComplete="off"
                       spellCheck={false}
-                      placeholder="wwxxxxxxxxxxxxxxxx"
+                      placeholder="ww…，在「我的企业」页面底部查看"
                       value={notifyForm.corpid}
                       onChange={(event) => updateNotifyForm({ corpid: event.target.value })}
-                      className={inputClass}
+                      className="input"
                     />
-                    <p className="text-xs text-ink-muted">企业微信管理后台「我的企业」页面底部可查看。</p>
-                  </div>
-                  <div className="space-y-1.5">
-                    <label htmlFor="notify-agent-id" className="block text-sm font-medium text-ink">
-                      应用 AgentId
-                    </label>
+                  </Field>
+                  <Field label="应用 AgentId" htmlFor="notify-agent-id">
                     <input
                       id="notify-agent-id"
                       name="agent_id"
                       type="text"
                       inputMode="numeric"
                       autoComplete="off"
-                      placeholder="1000002"
+                      placeholder="用于发送通知的自建应用 ID，如 1000002"
                       value={notifyForm.agentId}
                       onChange={(event) => updateNotifyForm({ agentId: event.target.value })}
-                      className={inputClass}
+                      className="input"
                     />
-                    <p className="text-xs text-ink-muted">用于发送通知的企业微信自建应用 ID。</p>
-                  </div>
-                  <div className="space-y-1.5">
-                    <label htmlFor="notify-secret" className="block text-sm font-medium text-ink">
-                      应用 Secret
-                    </label>
+                  </Field>
+                  <Field label="应用 Secret" htmlFor="notify-secret">
                     <div className="relative">
                       <input
                         id="notify-secret"
@@ -862,62 +842,50 @@ export function SettingsPage({
                         type={showSecret ? "text" : "password"}
                         autoComplete="new-password"
                         spellCheck={false}
-                        placeholder={notify.has_secret ? "已配置，留空保持不变" : "请输入应用 Secret"}
+                        placeholder={
+                          notify.has_secret
+                            ? "已配置，留空保持不变（只写不读）"
+                            : "只写不读，填入应用 Secret"
+                        }
                         value={notifyForm.secret}
                         onChange={(event) => updateNotifyForm({ secret: event.target.value })}
-                        aria-describedby="notify-secret-help"
-                        className={`${inputClass} pr-12`}
+                        className="input pr-12"
                       />
                       <button
                         type="button"
                         onClick={() => setShowSecret((prev) => !prev)}
                         aria-label={showSecret ? "隐藏 Secret" : "显示 Secret"}
                         aria-pressed={showSecret}
-                        className="focus-ring absolute right-1 top-1/2 inline-flex h-9 w-9 -translate-y-1/2 cursor-pointer items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-ink/5 hover:text-ink"
+                        className="focus-ring absolute right-1 top-1/2 inline-flex h-10 w-10 -translate-y-1/2 cursor-pointer items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-ink/6 hover:text-ink"
                       >
                         {showSecret ? <IconEyeOff className="h-4 w-4" /> : <IconEye className="h-4 w-4" />}
                       </button>
                     </div>
-                    <p id="notify-secret-help" className="text-xs text-ink-muted">
-                      Secret 只写不读：保存后不会在任何页面或接口回显，留空表示保持原有 Secret 不变。
-                    </p>
-                  </div>
-                  <div className="space-y-1.5">
-                    <label htmlFor="notify-touser" className="block text-sm font-medium text-ink">
-                      接收人（touser）
-                    </label>
+                  </Field>
+                  <Field label="接收人（touser）" htmlFor="notify-touser">
                     <input
                       id="notify-touser"
                       name="touser"
                       type="text"
                       autoComplete="off"
                       spellCheck={false}
-                      placeholder="@all 或 zhangsan|lisi"
+                      placeholder="多个成员用 | 分隔；@all 表示全部可见成员"
                       value={notifyForm.touser}
                       onChange={(event) => updateNotifyForm({ touser: event.target.value })}
-                      aria-describedby="notify-touser-help"
-                      className={inputClass}
+                      className="input"
                     />
-                    <p id="notify-touser-help" className="text-xs text-ink-muted">
-                      多个成员用 | 分隔；@all 表示应用可见范围内的全部成员。
-                    </p>
-                  </div>
+                  </Field>
                 </div>
 
-                <div className="mt-5 rounded-2xl border border-line bg-surface-raised/60 p-4">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <h3 className="text-sm font-semibold text-ink">短信验证码回调（可选）</h3>
-                      <p className="mt-0.5 max-w-2xl text-xs text-ink-muted">
-                        配置企业微信「接收消息」回调后，登录需要短信验证码时可直接在企业微信里回复 #验证码，也可发送「登录」「查看IP」等指令。
-                      </p>
-                    </div>
+                <div className="space-y-5 border-t border-line pt-6">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-ink">短信验证码回调（可选）</h3>
                     <button
                       type="button"
                       onClick={() => setShowCallbackSecrets((prev) => !prev)}
                       aria-label={showCallbackSecrets ? "隐藏回调密钥" : "显示回调密钥"}
                       aria-pressed={showCallbackSecrets}
-                      className="focus-ring inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs text-ink-muted transition-colors hover:bg-ink/5 hover:text-ink"
+                      className="focus-ring inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs text-ink-muted transition-colors hover:bg-ink/6 hover:text-ink"
                     >
                       {showCallbackSecrets ? (
                         <IconEyeOff className="h-4 w-4" />
@@ -928,19 +896,17 @@ export function SettingsPage({
                     </button>
                   </div>
 
-                  <div className="mt-4 space-y-1.5">
-                    <label htmlFor="notify-callback-url" className="block text-sm font-medium text-ink">
-                      回调地址
-                    </label>
+                  <Field label="回调地址" htmlFor="notify-callback-url">
                     <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                       <input
                         id="notify-callback-url"
                         name="callback_url"
                         type="text"
                         readOnly
+                        placeholder="企业微信后台「接收消息 → 设置 API 接收」的 URL 填此地址"
                         value={callbackUrl}
                         onFocus={(event) => event.currentTarget.select()}
-                        className={`${inputClass} flex-1 font-mono text-xs sm:text-sm`}
+                        className="input min-w-0 flex-1 font-mono text-xs sm:text-sm"
                       />
                       <Button
                         variant="secondary"
@@ -958,21 +924,10 @@ export function SettingsPage({
                         {copiedCallbackUrl ? "已复制" : "复制回调地址"}
                       </Button>
                     </div>
-                    <p className="text-xs text-ink-muted">
-                      在企业微信管理后台 → 应用 → 接收消息 → 设置 API 接收：URL 填上面的回调地址，Token 与
-                      EncodingAESKey 填下方两项（与后台保持一致）。路径固定为{" "}
-                      <code className="rounded bg-ink/5 px-1 py-0.5 font-mono text-[11px]">
-                        /api/wecom/callback
-                      </code>
-                      。
-                    </p>
-                  </div>
+                  </Field>
 
-                  <div className="mt-4 grid gap-4 sm:grid-cols-2">
-                    <div className="space-y-1.5">
-                      <label htmlFor="notify-callback-token" className="block text-sm font-medium text-ink">
-                        回调 Token
-                      </label>
+                  <div className="grid gap-x-6 gap-y-5 sm:grid-cols-2">
+                    <Field label="回调 Token" htmlFor="notify-callback-token">
                       <input
                         id="notify-callback-token"
                         name="callback_token"
@@ -981,22 +936,15 @@ export function SettingsPage({
                         spellCheck={false}
                         placeholder={
                           notify.has_callback_token
-                            ? "已配置，留空保持不变"
-                            : "企业微信后台设置的 Token（字母数字）"
+                            ? "已配置，留空保持不变（只写不读）"
+                            : "只写不读，企业微信后台设置的 Token（字母数字）"
                         }
                         value={notifyForm.callbackToken}
                         onChange={(event) => updateNotifyForm({ callbackToken: event.target.value })}
-                        aria-describedby="notify-callback-token-help"
-                        className={inputClass}
+                        className="input"
                       />
-                      <p id="notify-callback-token-help" className="text-xs text-ink-muted">
-                        Token 只写不读：保存后不会在任何页面或接口回显，留空表示保持原有值不变。
-                      </p>
-                    </div>
-                    <div className="space-y-1.5">
-                      <label htmlFor="notify-callback-aes-key" className="block text-sm font-medium text-ink">
-                        回调 EncodingAESKey
-                      </label>
+                    </Field>
+                    <Field label="回调 EncodingAESKey" htmlFor="notify-callback-aes-key">
                       <input
                         id="notify-callback-aes-key"
                         name="callback_aes_key"
@@ -1004,31 +952,26 @@ export function SettingsPage({
                         autoComplete="new-password"
                         spellCheck={false}
                         placeholder={
-                          notify.has_callback_aes_key ? "已配置，留空保持不变" : "43 位 Base64 字符"
+                          notify.has_callback_aes_key
+                            ? "已配置，留空保持不变（只写不读）"
+                            : "43 位 Base64 字符（只写不读）"
                         }
                         value={notifyForm.callbackAesKey}
                         onChange={(event) => updateNotifyForm({ callbackAesKey: event.target.value })}
-                        aria-describedby="notify-callback-aes-key-help"
-                        className={inputClass}
+                        className="input"
                       />
-                      <p id="notify-callback-aes-key-help" className="text-xs text-ink-muted">
-                        必须是 43 位 Base64 字符（A–Z、a–z、0–9、+、/），同样只写不读、留空保持不变。
-                      </p>
-                    </div>
+                    </Field>
                   </div>
 
-                  {callbackError ? (
-                    <div className="mt-3">
-                      <InlineError>{callbackError}</InlineError>
-                    </div>
-                  ) : null}
-
-                  <p className="mt-3 text-xs leading-relaxed text-ink-muted">
-                    💡 登录需要短信验证码时，请直接回复「#123456」这种带 # 的格式；也可发送「登录」检查/执行登录、发送「查看IP」查看当前公网 IP。
-                  </p>
+                  {callbackError ? <InlineError>{callbackError}</InlineError> : null}
                 </div>
 
-                <div className="mt-5 flex flex-wrap items-center gap-3">
+                <div className="flex flex-wrap items-center justify-end gap-3">
+                  {notifyDirty ? (
+                    <span className="text-xs text-ink-muted">
+                      通知设置有未保存的修改，保存后才能发送测试消息
+                    </span>
+                  ) : null}
                   <Button
                     variant="secondary"
                     size="sm"
@@ -1039,19 +982,12 @@ export function SettingsPage({
                   >
                     发送测试消息
                   </Button>
-                  <span className="text-xs text-ink-muted">
-                    {notifyDirty
-                      ? "通知设置有未保存的修改，保存后才能发送测试消息"
-                      : "使用已保存的配置向接收人发送一条测试消息"}
-                  </span>
                 </div>
                 {testResult ? (
                   <div
                     role={testResult.ok ? "status" : "alert"}
-                    className={`mt-3 flex items-start gap-2 rounded-xl border px-3 py-2 text-sm ${
-                      testResult.ok
-                        ? "border-ok/30 bg-ok/10 text-ok"
-                        : "border-danger/35 bg-danger/10 text-danger"
+                    className={`flex items-start gap-2 rounded-lg px-3 py-2 text-sm ${
+                      testResult.ok ? "bg-ok/10 text-ok" : "bg-danger/10 text-danger"
                     }`}
                   >
                     {testResult.ok ? (
@@ -1064,118 +1000,107 @@ export function SettingsPage({
                     </span>
                   </div>
                 ) : null}
-
-                <p className="mt-4 text-xs leading-relaxed text-ink-faint">
-                  登录二维码过期（约 115 秒）后会自动重新生成并再次推送，本次最多连续推送{" "}
-                  {notify.max_qr_pushes} 次（最小间隔 {notify.min_interval} 秒）；扫码后如提示短信验证，
-                  {notify.callback_configured
-                    ? "可直接在企业微信里回复 #验证码（也已配置回调），也可打开网页输入"
-                    : "验证码需在网页上输入（配置回调后可直接在企业微信里回复 #验证码）"}
-                  （会再推送一条提醒）。
-                </p>
-              </>
+              </div>
             )}
-          </Card>
-          {saveBar}
-        </>
-      ) : null}
+            <div>{saveBar}</div>
+          </section>
+        ) : null}
 
-      {activeTab === "about" ? (
-        <Card className="p-5 sm:p-6">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
+        {activeTab === "about" ? (
+          <section aria-label="关于与版本" className="space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight text-ink">
                 <IconInfo className="h-4 w-4 text-ink-muted" />
                 关于与版本
               </h2>
-              <p className="mt-1 text-xs text-ink-muted">
-                WeChatIP · 企业微信可信 IP 自动维护工具 · MIT License
-              </p>
+              <StatusPill tone="neutral">v{versionInfo?.current || "…"}</StatusPill>
             </div>
-            <StatusPill tone="neutral">v{versionInfo?.current || "…"}</StatusPill>
-          </div>
+            <p className="text-sm text-ink-muted">
+              WeChatIP · 企业微信可信 IP 自动维护工具 · MIT License
+            </p>
 
-          <div className="mt-4 flex flex-wrap items-center gap-3">
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => void onCheckVersion(true)}
-              loading={versionLoading}
-              disabled={versionLoading}
-              icon={<IconRefresh className="h-4 w-4" />}
-            >
-              检查更新
-            </Button>
-            <a
-              href="https://github.com/NikoYomi/wechat-ip"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="focus-ring inline-flex h-9 items-center rounded-lg px-2 text-xs text-ink-muted underline-offset-2 transition-colors hover:text-ink hover:underline"
-            >
-              项目主页
-            </a>
-            <a
-              href="https://github.com/NikoYomi/wechat-ip/releases"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="focus-ring inline-flex h-9 items-center rounded-lg px-2 text-xs text-ink-muted underline-offset-2 transition-colors hover:text-ink hover:underline"
-            >
-              Releases
-            </a>
-          </div>
-
-          <div className="mt-3" role="status" aria-live="polite">
-            {versionInfo?.error ? (
-              <div
-                role="alert"
-                className="flex items-start gap-2 rounded-xl border border-danger/35 bg-danger/10 px-3 py-2 text-sm text-danger"
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <a
+                href="https://github.com/NikoYomi/wechat-ip"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="focus-ring inline-flex h-11 items-center rounded-lg px-2.5 text-xs text-ink-muted underline-offset-2 transition-colors hover:text-ink hover:underline sm:h-9"
               >
-                <IconAlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                <span className="[overflow-wrap:anywhere]">
-                  检查更新失败：{versionInfo.error}（可点击「检查更新」重试）
-                </span>
-              </div>
-            ) : versionInfo?.latest ? (
-              versionInfo.has_update ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/30 bg-accent/10 px-3 py-2 text-sm">
-                  <span className="flex items-center gap-2 font-medium text-ink">
-                    <IconArrowUp className="h-4 w-4 text-accent" />
-                    发现新版本 v{versionInfo.latest}（当前 v{versionInfo.current}）
-                    {versionInfo.published_at ? (
-                      <span className="text-xs font-normal text-ink-muted">
-                        · 发布于 {versionInfo.published_at.slice(0, 10)}
-                      </span>
-                    ) : null}
+                项目主页
+              </a>
+              <a
+                href="https://github.com/NikoYomi/wechat-ip/releases"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="focus-ring inline-flex h-11 items-center rounded-lg px-2.5 text-xs text-ink-muted underline-offset-2 transition-colors hover:text-ink hover:underline sm:h-9"
+              >
+                Releases
+              </a>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void onCheckVersion(true)}
+                loading={versionLoading}
+                disabled={versionLoading}
+                icon={<IconRefresh className="h-4 w-4" />}
+              >
+                检查更新
+              </Button>
+            </div>
+
+            <div role="status" aria-live="polite">
+              {versionInfo?.error ? (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger"
+                >
+                  <IconAlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span className="[overflow-wrap:anywhere]">
+                    检查更新失败：{versionInfo.error}（可点击「检查更新」重试）
                   </span>
-                  <a
-                    href={
-                      versionInfo.release_url ||
-                      "https://github.com/NikoYomi/wechat-ip/releases"
-                    }
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="focus-ring inline-flex h-9 items-center rounded-xl bg-accent px-3 text-xs font-medium text-accent-ink transition-colors hover:bg-accent/90"
-                  >
-                    查看 Release
-                  </a>
                 </div>
+              ) : versionInfo?.latest ? (
+                versionInfo.has_update ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-accent/8 px-3.5 py-3 text-sm">
+                    <span className="flex flex-wrap items-center gap-2 font-medium text-ink">
+                      <IconArrowUp className="h-4 w-4 text-accent" />
+                      发现新版本 v{versionInfo.latest}（当前 v{versionInfo.current}）
+                      {versionInfo.published_at ? (
+                        <span className="text-xs font-normal text-ink-muted">
+                          · 发布于 {versionInfo.published_at.slice(0, 10)}
+                        </span>
+                      ) : null}
+                    </span>
+                    <a
+                      href={
+                        versionInfo.release_url ||
+                        "https://github.com/NikoYomi/wechat-ip/releases"
+                      }
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="focus-ring inline-flex h-11 items-center rounded-[0.625rem] bg-accent px-3.5 text-xs font-semibold text-accent-ink transition-colors hover:bg-accent/90 sm:h-9"
+                    >
+                      查看 Release
+                    </a>
+                  </div>
+                ) : (
+                  <p className="flex flex-wrap items-center gap-2 text-sm text-ink-muted">
+                    <IconCheckCircle className="h-4 w-4 text-ok" />
+                    已是最新版本
+                    <span className="text-xs text-ink-faint">
+                      （检查时间：{formatDateTime(versionInfo.checked_at)}）
+                    </span>
+                  </p>
+                )
               ) : (
-                <p className="flex items-center gap-2 text-sm text-ink-muted">
-                  <IconCheckCircle className="h-4 w-4 text-ok" />
-                  已是最新版本
-                  <span className="text-xs text-ink-faint">
-                    （检查时间：{formatDateTime(versionInfo.checked_at)}）
-                  </span>
+                <p className="text-sm text-ink-muted">
+                  {versionLoading ? "正在检查更新…" : "尚未检查更新"}
                 </p>
-              )
-            ) : (
-              <p className="text-sm text-ink-muted">
-                {versionLoading ? "正在检查更新…" : "尚未检查更新"}
-              </p>
-            )}
-          </div>
-        </Card>
-      ) : null}
+              )}
+            </div>
+          </section>
+        ) : null}
+      </div>
     </div>
   );
 }

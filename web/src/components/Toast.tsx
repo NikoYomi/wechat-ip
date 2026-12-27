@@ -31,12 +31,6 @@ const ICONS: Record<ToastKind, ReactNode> = {
   info: <IconInfo className="h-4 w-4 text-info" />,
 };
 
-const BORDERS: Record<ToastKind, string> = {
-  success: "border-ok/35",
-  error: "border-danger/40",
-  info: "border-line",
-};
-
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const counter = useRef(0);
@@ -68,7 +62,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           <div
             key={toast.id}
             role={toast.kind === "error" ? "alert" : "status"}
-            className={`pointer-events-auto flex w-full max-w-sm items-start gap-2.5 rounded-2xl border bg-surface px-4 py-3 text-sm text-ink shadow-[0_24px_48px_-24px_rgba(0,0,0,0.6)] ${BORDERS[toast.kind]}`}
+            className="pointer-events-auto flex w-full max-w-sm items-start gap-2.5 rounded-xl border border-line bg-surface px-3.5 py-2.5 text-sm text-ink shadow-[var(--shadow-pop)]"
           >
             <span aria-hidden="true" className="mt-0.5 inline-flex shrink-0">
               {ICONS[toast.kind]}
@@ -80,7 +74,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               type="button"
               onClick={() => dismiss(toast.id)}
               aria-label="关闭提示"
-              className="focus-ring -m-1 inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-ink/5 hover:text-ink"
+              className="focus-ring -m-1 inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-ink-faint transition-colors hover:bg-ink/6 hover:text-ink"
             >
               <IconX className="h-4 w-4" />
             </button>

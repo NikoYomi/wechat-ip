@@ -4,7 +4,6 @@ import { api, errorMessage } from "../api";
 import { useToast } from "../components/Toast";
 import {
   Button,
-  Card,
   EmptyState,
   IconButton,
   InlineError,
@@ -215,18 +214,15 @@ export function AppsPage({
   };
 
   return (
-    <div className="space-y-6">
-      <PageHeader
-        title="应用管理"
-        description="添加多个企业微信自建应用；IP 变化时会把新 IP 合并进每个已启用应用的企业可信 IP。"
-      />
+    <div>
+      <PageHeader title="应用管理" />
 
-      <Card className="p-5 sm:p-6">
-        <form onSubmit={handleAdd} className="space-y-2.5" noValidate>
-          <label htmlFor="app-input" className="block text-sm font-medium text-ink">
+      <section aria-label="添加应用">
+        <form onSubmit={handleAdd} className="space-y-3" noValidate>
+          <label htmlFor="app-input" className="block text-xs font-medium text-ink-muted">
             应用管理页地址或应用 ID
           </label>
-          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-start">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
             <textarea
               id="app-input"
               name="app"
@@ -243,9 +239,8 @@ export function AppsPage({
                 setInput(event.target.value);
                 setError(null);
               }}
-              aria-describedby="app-input-help"
               aria-invalid={error ? true : undefined}
-              className="focus-ring min-h-[6rem] w-full min-w-0 flex-1 resize-y rounded-xl border border-line bg-surface-raised px-3.5 py-2.5 font-mono text-[13px] leading-relaxed text-ink placeholder:font-sans placeholder:text-ink-faint"
+              className="input h-auto min-h-[9.5rem] min-w-0 flex-1 resize-y py-3 font-mono text-[13px] leading-relaxed placeholder:font-sans sm:min-h-[5.5rem]"
             />
             <Button
               type="submit"
@@ -258,13 +253,6 @@ export function AppsPage({
               添加应用
             </Button>
           </div>
-          <p id="app-input-help" className="text-xs leading-relaxed text-ink-muted">
-            支持<b className="font-medium text-ink">一次输入多个</b>：每个可以是纯应用 ID（4–20 位数字）或完整应用管理页地址（含{" "}
-            <code className="rounded bg-ink/5 px-1 py-0.5 font-mono text-[11px]">
-              #apps/modApiApp/&lt;应用ID&gt;
-            </code>
-            ），用英文/中文逗号（, ，）、分号（; ；）、顿号（、）、空格或换行分隔；重复的自动跳过，无效项逐条提示原因。添加后会自动尝试读取应用名称（已有的未命名应用会在启动/登录后自动回填，也可点「获取名称」/「重新获取」）；读取失败时卡片会显示原因，也可以手动「编辑名称」。
-          </p>
           <p className="min-h-5 text-xs text-ink-muted" aria-live="polite">
             {preview.ids.length > 0 ? (
               <>
@@ -304,7 +292,7 @@ export function AppsPage({
                   {result.added.map((item) => (
                     <li
                       key={item.app_id}
-                      className="inline-flex items-center gap-1.5 rounded-full border border-ok/30 bg-ok/10 px-2.5 py-1 text-xs font-medium text-ok"
+                      className="inline-flex items-center gap-1.5 rounded-full bg-ok/10 px-2.5 py-1 text-xs font-medium text-ok"
                     >
                       <IconCheckCircle className="h-3.5 w-3.5" />
                       已添加 <span className="font-mono">{item.app_id}</span>
@@ -346,45 +334,43 @@ export function AppsPage({
             </div>
           ) : null}
         </form>
-      </Card>
+      </section>
 
-      <section aria-labelledby="apps-list-title" className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 id="apps-list-title" className="text-base font-semibold tracking-tight text-ink">
-            已配置的应用
-          </h2>
-          <div className="flex items-center gap-2">
-            {apps ? <span className="text-xs text-ink-muted">共 {apps.length} 个</span> : null}
-            {apps && anyUnnamed ? (
-              <Button
-                variant="secondary"
-                size="sm"
-                loading={nameFetching === "all"}
-                disabled={nameFetching !== null || anyNamePending}
-                onClick={() => void handleFetchAllNames()}
-                icon={<IconRefresh className="h-3.5 w-3.5" />}
-              >
-                获取全部名称
-              </Button>
-            ) : null}
+      <section aria-labelledby="apps-list-title" className="mt-10">
+        <div className="flex flex-wrap items-end justify-between gap-2">
+          <div>
+            <h2 id="apps-list-title" className="text-sm font-semibold tracking-tight text-ink">
+              已配置的应用
+            </h2>
+            {apps ? <p className="mt-0.5 text-xs text-ink-faint">共 {apps.length} 个</p> : null}
           </div>
+          {apps && anyUnnamed ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              loading={nameFetching === "all"}
+              disabled={nameFetching !== null || anyNamePending}
+              onClick={() => void handleFetchAllNames()}
+              icon={<IconRefresh className="h-3.5 w-3.5" />}
+            >
+              获取全部名称
+            </Button>
+          ) : null}
         </div>
 
         {apps === null ? (
-          <div className="grid gap-4 md:grid-cols-2">
-            <Skeleton className="h-40" />
-            <Skeleton className="h-40" />
+          <div className="mt-4 space-y-1 border-t border-line pt-1">
+            <Skeleton className="h-24" />
+            <Skeleton className="h-24" />
           </div>
         ) : apps.length === 0 ? (
-          <Card>
-            <EmptyState
-              icon={<IconApps className="h-5 w-5" />}
-              title="还没有添加应用"
-              description="把企业微信自建应用的完整管理页地址，或应用 ID（如 1000002），粘贴到上方输入框即可（支持一次粘贴多个、自动尝试读取应用名称）。"
-            />
-          </Card>
+          <EmptyState
+            icon={<IconApps className="h-5 w-5" />}
+            title="还没有添加应用"
+            description="粘贴应用 ID 或管理页地址到上方输入框。"
+          />
         ) : (
-          <ul className="grid gap-4 md:grid-cols-2">
+          <ul className="mt-4 grid gap-4 md:grid-cols-2">
             {apps.map((app) => {
               const meta = appStatusMeta(app.last_status);
               const busy = busyId === app.app_id;
@@ -393,7 +379,7 @@ export function AppsPage({
               return (
                 <li
                   key={app.app_id}
-                  className={`card flex flex-col gap-3 p-5 ${app.enabled ? "" : "opacity-70"}`}
+                  className={`panel flex flex-col p-5 ${app.enabled ? "" : "opacity-65"}`}
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0 flex-1">
@@ -409,46 +395,44 @@ export function AppsPage({
                           >
                             应用名称（留空表示不命名）
                           </label>
-                          <div className="flex flex-col gap-2 sm:flex-row">
-                            <input
-                              id={`app-name-${app.app_id}`}
-                              name="name"
-                              type="text"
-                              autoComplete="off"
-                              spellCheck={false}
-                              maxLength={APP_NAME_MAX_LEN}
-                              placeholder="例如：影视插件"
-                              value={nameDraft}
-                              onChange={(event) => {
-                                setNameDraft(event.target.value);
+                          <input
+                            id={`app-name-${app.app_id}`}
+                            name="name"
+                            type="text"
+                            autoComplete="off"
+                            spellCheck={false}
+                            maxLength={APP_NAME_MAX_LEN}
+                            placeholder="例如：影视插件"
+                            value={nameDraft}
+                            onChange={(event) => {
+                              setNameDraft(event.target.value);
+                              setNameError(null);
+                            }}
+                            aria-label={`应用 ${app.app_id} 名称`}
+                            className="input"
+                          />
+                          <div className="flex flex-wrap items-center justify-end gap-1.5">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              disabled={nameSaving}
+                              onClick={() => {
+                                setNameEditId(null);
                                 setNameError(null);
                               }}
-                              aria-label={`应用 ${app.app_id} 名称`}
-                              className="focus-ring h-10 w-full min-w-0 rounded-xl border border-line bg-surface-raised px-3 text-sm text-ink placeholder:text-ink-faint"
-                            />
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              <Button
-                                type="submit"
-                                variant="primary"
-                                size="sm"
-                                loading={nameSaving}
-                                disabled={nameSaving}
-                              >
-                                保存名称
-                              </Button>
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="sm"
-                                disabled={nameSaving}
-                                onClick={() => {
-                                  setNameEditId(null);
-                                  setNameError(null);
-                                }}
-                              >
-                                取消
-                              </Button>
-                            </div>
+                            >
+                              取消
+                            </Button>
+                            <Button
+                              type="submit"
+                              variant="primary"
+                              size="sm"
+                              loading={nameSaving}
+                              disabled={nameSaving}
+                            >
+                              保存名称
+                            </Button>
                           </div>
                           <p className="font-mono text-[11px] text-ink-faint">
                             应用编号：{app.app_id}
@@ -459,7 +443,7 @@ export function AppsPage({
                         <>
                           <div className="flex flex-wrap items-center gap-2">
                             <span
-                              className={`truncate text-base font-semibold tracking-tight ${
+                              className={`truncate text-[15px] font-semibold tracking-tight ${
                                 app.name ? "text-ink" : "text-ink-faint"
                               }`}
                               title={app.name || undefined}
@@ -468,12 +452,12 @@ export function AppsPage({
                             </span>
                             {!app.enabled ? <span className="chip">已停用</span> : null}
                           </div>
-                          <p className="mt-0.5 font-mono text-xs text-ink-muted">
+                          <p className="mt-0.5 font-mono text-xs text-ink-faint">
                             应用编号：{app.app_id}
                           </p>
                           {app.name_status === "pending" ? (
                             <p
-                              className="mt-1 flex items-center gap-1.5 text-xs text-info"
+                              className="mt-2 flex items-center gap-1.5 text-xs text-info"
                               role="status"
                             >
                               <IconRefresh className="h-3.5 w-3.5 animate-spin" />
@@ -481,7 +465,7 @@ export function AppsPage({
                             </p>
                           ) : null}
                           {!app.name && app.name_status === "failed" && app.name_message ? (
-                            <p className="mt-1 flex items-start gap-1.5 text-xs leading-relaxed text-ink-muted [overflow-wrap:anywhere]">
+                            <p className="mt-2 flex items-start gap-1.5 text-xs leading-relaxed text-ink-muted [overflow-wrap:anywhere]">
                               <IconAlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn" />
                               <span>未获取到名称：{app.name_message}</span>
                             </p>
@@ -489,33 +473,42 @@ export function AppsPage({
                         </>
                       )}
                     </div>
-                    <StatusPill
-                      tone={meta.tone}
-                      icon={
-                        meta.tone === "ok" ? (
-                          <IconCheckCircle className="h-3.5 w-3.5" />
-                        ) : meta.tone === "danger" ? (
-                          <IconXCircle className="h-3.5 w-3.5" />
-                        ) : (
-                          <IconClock className="h-3.5 w-3.5" />
-                        )
-                      }
-                    >
-                      {meta.label}
-                    </StatusPill>
+
+                    <div className="flex shrink-0 items-center gap-2">
+                      <StatusPill
+                        tone={meta.tone}
+                        icon={
+                          meta.tone === "ok" ? (
+                            <IconCheckCircle className="h-3 w-3" />
+                          ) : meta.tone === "danger" ? (
+                            <IconXCircle className="h-3 w-3" />
+                          ) : (
+                            <IconClock className="h-3 w-3" />
+                          )
+                        }
+                      >
+                        {meta.label}
+                      </StatusPill>
+                    </div>
                   </div>
 
-                  <p className="min-h-[2.5rem] text-sm leading-relaxed text-ink-muted [overflow-wrap:anywhere]">
-                    {app.last_message ||
-                      (app.last_status === "never" ? "尚未更新过可信 IP" : "没有详细信息")}
-                  </p>
-                  <p className="text-xs text-ink-faint">
-                    最近尝试：{timeAgo(app.last_run_at, nowSec)} · 最近成功：
-                    {timeAgo(app.last_success_at, nowSec)}
-                  </p>
+                  {!editingName ? (
+                    <div className="mt-3 flex-1">
+                      <p className="min-h-[2.5rem] text-sm leading-relaxed text-ink-muted [overflow-wrap:anywhere]">
+                        {app.last_message ||
+                          (app.last_status === "never" ? "尚未更新过可信 IP" : "没有详细信息")}
+                      </p>
+                      <p className="mt-1 text-xs text-ink-faint">
+                        最近尝试：{timeAgo(app.last_run_at, nowSec)} · 最近成功：
+                        {timeAgo(app.last_success_at, nowSec)}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="flex-1" />
+                  )}
 
-                  <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
-                    <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="mt-4 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-t border-line pt-3">
+                    <div className="flex flex-wrap items-center gap-0.5">
                       <Button
                         variant="ghost"
                         size="sm"
@@ -597,10 +590,6 @@ export function AppsPage({
           </ul>
         )}
       </section>
-
-      <p className="text-xs text-ink-faint">
-        停用或删除应用不会修改企业微信后台中已配置的可信 IP；需要清理时请前往企业微信管理后台操作。
-      </p>
     </div>
   );
 }
