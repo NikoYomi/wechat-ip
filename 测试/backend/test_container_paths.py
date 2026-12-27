@@ -210,6 +210,74 @@ class TestStaticServingRegression:
             assert "前端尚未构建" in data["message"]
 
 
+def _static_client(tmp_path: Path, static_dir: Path):
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        static_dir=static_dir,
+        scheduler_enabled=False,
+    )
+    app = create_app(settings, start_scheduler=False)
+
+    @asynccontextmanager
+    async def ctx():
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                yield client
+
+    return ctx
+
+
+class TestFaviconServing:
+    """favicon 采集：/favicon.ico 必须是真实 ICO（image/x-icon），缺失静态路径不能落回 SPA HTML。"""
+
+    def test_repo_has_real_favicon_ico_and_head_link(self):
+        ico = PROJECT_ROOT / "web" / "public" / "favicon.ico"
+        assert ico.is_file(), "缺少 web/public/favicon.ico"
+        data = ico.read_bytes()
+        assert data[:4] == b"\x00\x00\x01\x00", data[:8]
+        assert len(data) > 100
+        index = (PROJECT_ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        assert 'href="/favicon.ico"' in index
+        assert 'href="/logo.svg"' in index
+        assert 'href="/favicon-32.png"' in index
+
+    async def test_favicon_ico_content_type_and_bytes(self, tmp_path):
+        dist = tmp_path / "dist"
+        write_index(dist, "WECHATIP-SPA-INDEX")
+        source = PROJECT_ROOT / "web" / "public" / "favicon.ico"
+        (dist / "favicon.ico").write_bytes(source.read_bytes())
+        async with _static_client(tmp_path, dist)() as client:
+            res = await client.get("/favicon.ico")
+            assert res.status_code == 200
+            assert res.headers["content-type"].split(";")[0].strip() == "image/x-icon"
+            assert res.content[:4] == b"\x00\x00\x01\x00"
+            assert b"WECHATIP-SPA-INDEX" not in res.content
+            # HEAD（curl -I）同样返回 image/x-icon，供只做 HEAD 的图标采集器判断
+            head = await client.head("/favicon.ico")
+            assert head.status_code == 200
+            assert head.headers["content-type"].split(";")[0].strip() == "image/x-icon"
+            assert int(head.headers["content-length"]) == len(source.read_bytes())
+
+    async def test_missing_static_paths_return_404_not_spa_html(self, tmp_path):
+        dist = tmp_path / "dist"
+        write_index(dist, "WECHATIP-SPA-INDEX")
+        (dist / "favicon-32.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        async with _static_client(tmp_path, dist)() as client:
+            for path in ("/favicon.svg", "/favicon.ico", "/robots.txt", "/apple-touch-icon.png"):
+                res = await client.get(path)
+                assert res.status_code == 404, f"{path} -> {res.status_code}"
+                assert "WECHATIP-SPA-INDEX" not in res.text
+            # 存在的静态文件仍正常返回
+            png = await client.get("/favicon-32.png")
+            assert png.status_code == 200 and png.content.startswith(b"\x89PNG")
+            # 无扩展名的前端路径仍走 SPA 兜底
+            spa = await client.get("/apps")
+            assert spa.status_code == 200 and "WECHATIP-SPA-INDEX" in spa.text
+
+
 class TestComposeSplit:
     def _text(self, name: str) -> str:
         return (PROJECT_ROOT / name).read_text(encoding="utf-8")

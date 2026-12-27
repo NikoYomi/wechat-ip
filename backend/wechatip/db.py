@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .event_cleanup import DONE_LEVELS, validate_cleanup_scope
+
 MAX_EVENTS = 500
 
 _SCHEMA = """
@@ -441,3 +443,28 @@ class Database:
                     (limit,),
                 ).fetchall()
         return [dict(r) for r in rows]
+
+    def count_events(self, scope: str = "all") -> int:
+        """统计指定清理范围内的日志条数：all 全部；done 已完成（info / success）。"""
+        target = validate_cleanup_scope(scope)
+        with self._lock:
+            if target == "done":
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS n FROM events WHERE level IN (?, ?)", DONE_LEVELS
+                ).fetchone()
+            else:
+                row = self._conn.execute("SELECT COUNT(*) AS n FROM events").fetchone()
+        return int(row["n"]) if row else 0
+
+    def delete_events(self, scope: str = "all") -> int:
+        """按清理范围删除日志并返回删除条数：all 全部；done 已完成（保留 warning / error）。"""
+        target = validate_cleanup_scope(scope)
+        with self._lock:
+            if target == "done":
+                cur = self._conn.execute(
+                    "DELETE FROM events WHERE level IN (?, ?)", DONE_LEVELS
+                )
+            else:
+                cur = self._conn.execute("DELETE FROM events")
+            self._conn.commit()
+        return int(cur.rowcount)

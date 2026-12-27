@@ -8,7 +8,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -242,7 +242,15 @@ def create_app(
             app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
         resolved_root = static_dir.resolve()
 
-        @app.get("/{full_path:path}", include_in_schema=False)
+        @app.api_route("/favicon.ico", methods=["GET", "HEAD"], include_in_schema=False)
+        async def favicon_ico() -> FileResponse:
+            """真实的 /favicon.ico（多尺寸 ICO，image/x-icon）；缺失时 404 而不是 SPA HTML。"""
+            ico_file = static_dir / "favicon.ico"
+            if not ico_file.is_file():
+                raise HTTPException(status_code=404, detail="资源不存在")
+            return FileResponse(ico_file, media_type="image/x-icon")
+
+        @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
         async def serve_spa(full_path: str) -> FileResponse:
             if full_path:
                 candidate = (static_dir / full_path).resolve()
@@ -251,7 +259,14 @@ def create_app(
                 except ValueError:
                     inside = False
                 if inside and candidate.is_file():
+                    if candidate.suffix.lower() == ".ico":
+                        # 明确返回 image/x-icon（不同系统的 mimetypes 对 .ico 的映射不一致）
+                        return FileResponse(candidate, media_type="image/x-icon")
                     return FileResponse(candidate)
+                # 带扩展名的静态资源路径（/favicon.ico、/favicon.svg、/robots.txt 等）
+                # 不存在时返回 404，绝不落到 SPA 兜底返回 index.html。
+                if Path(full_path).suffix:
+                    raise HTTPException(status_code=404, detail="资源不存在")
             return FileResponse(index_file)
     else:
 

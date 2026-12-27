@@ -119,6 +119,7 @@ def attach_error_collectors(page) -> list[str]:
         "/api/status",  # 「会话被踢 → 401 自动回登录页」场景中轮询/加载触发的 401
         "/api/apps",
         "/api/events",
+        "/api/events/cleanup",
         "/api/version",
         "/api/settings",
     )
@@ -193,6 +194,14 @@ async def login_ui(
         await page.get_by_role("heading", name=expect_heading).wait_for()
 
 
+async def assert_right_aligned(locator, label: str) -> None:
+    """按钮所在的操作行应右对齐（justify-end）。"""
+    classes = await locator.evaluate(
+        "el => (el.parentElement ? el.parentElement.className : '')"
+    )
+    assert "justify-end" in str(classes), f"{label} 应右对齐（justify-end），实际父级 class={classes}"
+
+
 async def no_horizontal_scroll(page, label: str) -> None:
     overflow = await page.evaluate(
         "() => document.documentElement.scrollWidth - document.documentElement.clientWidth"
@@ -227,6 +236,21 @@ async def run_main_flow(browser, origin: str) -> None:
             asset = await asset_client.get(path)
             assert asset.status_code == 200 and len(asset.content) > 50, path
             assert ctype in asset.headers.get("content-type", ""), (path, asset.headers.get("content-type"))
+        # /favicon.ico 必须是真实 ICO（image/x-icon），不能是 SPA 的 index.html
+        ico = await asset_client.get("/favicon.ico")
+        assert ico.status_code == 200, ico.status_code
+        assert ico.headers.get("content-type", "").split(";")[0].strip() == "image/x-icon", ico.headers.get("content-type")
+        assert ico.content[:4] == b"\x00\x00\x01\x00", ico.content[:8]
+        assert b"<html" not in ico.content.lower()
+        ico_head = await asset_client.head("/favicon.ico")
+        assert ico_head.status_code == 200
+        assert ico_head.headers.get("content-type", "").split(";")[0].strip() == "image/x-icon"
+        # 不存在的常见图标路径返回 404，不落到 SPA 兜底返回 HTML
+        for missing in ("/favicon.svg", "/robots.txt"):
+            res = await asset_client.get(missing)
+            assert res.status_code == 404, (missing, res.status_code)
+            assert "<html" not in res.text.lower(), missing
+    assert any(href == "/favicon.ico" for _, href, _ in link_rels), link_rels
     await page.locator('img[alt="WeChatIP Logo"]').wait_for()
     await settle(page, 400)
     await no_horizontal_scroll(page, "桌面登录页")
@@ -252,11 +276,11 @@ async def run_main_flow(browser, origin: str) -> None:
     await page.get_by_text("203.0.113.25").first.wait_for()
     await page.locator('aside img[src="/logo.svg"]').wait_for()
     await page.get_by_text("影视插件").first.wait_for()
-    await page.locator('section[aria-labelledby="apps-section-title"] .grid').first.wait_for()
-    dash_cols = await page.locator(
-        'section[aria-labelledby="apps-section-title"] .grid'
-    ).first.evaluate("el => getComputedStyle(el).gridTemplateColumns.split(' ').length")
-    assert dash_cols == 2, f"总览应用卡片应为两列网格，实际 {dash_cols}"
+    await page.locator('section[aria-labelledby="apps-section-title"] ul li').first.wait_for()
+    dash_rows = await page.locator(
+        'section[aria-labelledby="apps-section-title"] ul > li'
+    ).count()
+    assert dash_rows == 2, f"总览应用列表应为行式布局（2 行），实际 {dash_rows}"
     await settle(page, 600)
     await no_horizontal_scroll(page, "桌面总览")
     await shot(page, "01-dashboard-dark.png")
@@ -272,6 +296,14 @@ async def run_main_flow(browser, origin: str) -> None:
     await page.locator("aside").get_by_role("button", name="应用管理").click()
     await page.get_by_role("heading", name="应用管理").wait_for()
     await settle(page)
+    # 新设计：不放大段解释文字（页面顶部 / 输入框下方 / 页面底部说明均已删除）
+    apps_html = await page.content()
+    for removed in (
+        "添加多个企业微信自建应用；IP 变化时会把新 IP 合并进每个已启用应用的企业可信 IP。",
+        "支持一次输入多个",
+        "停用或删除应用不会修改企业微信后台中已配置的可信 IP",
+    ):
+        assert removed not in apps_html, f"应用管理页仍出现已删除文案：{removed}"
     await shot(page, "03-apps.png")
 
     def app_card(app_id: str):
@@ -286,6 +318,9 @@ async def run_main_flow(browser, origin: str) -> None:
         "el => getComputedStyle(el).gridTemplateColumns.split(' ').length"
     )
     assert app_cols == 2, f"应用卡片应为两列网格，实际 {app_cols}"
+    # 卡片是新设计语言的扁平单层面板（不是嵌套边框卡片）
+    card_radius = await app_card("1000002").evaluate("el => getComputedStyle(el).borderRadius")
+    assert card_radius != "0px", card_radius
 
     await app_input.fill(
         "https://work.weixin.qq.com/wework_admin/frame#apps/modApiApp/3000004"
@@ -358,6 +393,11 @@ async def run_main_flow(browser, origin: str) -> None:
     await page.locator("aside").get_by_role("button", name="事件日志").click()
     await page.get_by_role("heading", name="事件日志").wait_for()
     await settle(page)
+    events_html = await page.content()
+    assert (
+        "登录、IP 检测与可信 IP 更新记录（最多保留最近 500 条，不记录 Cookie 等敏感信息）"
+        not in events_html
+    ), "事件日志页仍出现已删除说明文字"
     await shot(page, "04-events.png")
     await page.get_by_role("button", name="警告", exact=True).click()
     await page.wait_for_timeout(250)
@@ -366,6 +406,55 @@ async def run_main_flow(browser, origin: str) -> None:
     )
     assert labels and all(label == "级别：警告" for label in labels), labels
     await page.get_by_role("button", name="全部", exact=True).click()
+
+    # 事件日志：自动清理设置（弹窗保存 → API 持久化）与手动清理（二次确认、显示条数）
+    await page.get_by_role("button", name="自动清理").click()
+    auto_dialog = page.get_by_role("dialog")
+    await auto_dialog.wait_for()
+    await auto_dialog.get_by_role("switch", name="开启自动清理").wait_for()
+    await auto_dialog.get_by_role("switch", name="开启自动清理").click()
+    await auto_dialog.get_by_label("清理间隔").select_option("3")
+    await auto_dialog.get_by_label("全部日志").check()
+    await settle(page, 200)
+    await shot(page, "04a-events-auto-cleanup.png", full_page=False)
+    await auto_dialog.get_by_role("button", name="保存设置").click()
+    await page.get_by_text("自动清理设置已保存").first.wait_for()
+    await auto_dialog.wait_for(state="detached")
+    async with httpx.AsyncClient(base_url=origin) as client:
+        await client.post("/api/auth/login", json={"username": "admin", "password": DEFAULT_PASSWORD})
+        cleanup_info = (await client.get("/api/events/cleanup")).json()
+    assert cleanup_info["settings"] == {"enabled": True, "interval_days": 3, "scope": "all"}, cleanup_info
+    assert cleanup_info["counts"]["all"] >= 1 and cleanup_info["counts"]["done"] >= 1, cleanup_info
+
+    # 手动清理：选择「已完成」→ 显示将清理条数 → 确认清理 → 记录清理事件并保留警告
+    await page.get_by_role("button", name="清理日志").click()
+    cleanup_dialog = page.get_by_role("dialog")
+    await cleanup_dialog.wait_for()
+    await cleanup_dialog.get_by_label("已完成").check()
+    await page.get_by_text("将清理").wait_for()
+    await settle(page, 200)
+    await shot(page, "04c-events-cleanup-confirm.png", full_page=False)
+    await cleanup_dialog.get_by_role("button", name="确认清理").click()
+    await page.get_by_text("已清理", exact=False).first.wait_for()
+    await cleanup_dialog.wait_for(state="detached")
+    async with httpx.AsyncClient(base_url=origin) as client:
+        await client.post("/api/auth/login", json={"username": "admin", "password": DEFAULT_PASSWORD})
+        after_cleanup = (await client.get("/api/events/cleanup")).json()
+        events_after = (await client.get("/api/events?limit=100")).json()
+    assert any("已清理" in e["message"] and "已完成" in e["message"] for e in events_after), events_after[:5]
+    assert any(e["level"] == "warning" for e in events_after), "已完成清理应保留警告/错误日志"
+    assert 1 <= after_cleanup["counts"]["done"] <= 2, after_cleanup  # 清理事件 + 本次测试登录事件
+    assert after_cleanup["counts"]["all"] > after_cleanup["counts"]["done"], after_cleanup
+    # 还原自动清理为默认（关闭 / 每 7 天 / 已完成），避免影响后续流程
+    await page.get_by_role("button", name="自动清理").click()
+    auto_dialog = page.get_by_role("dialog")
+    await auto_dialog.wait_for()
+    await auto_dialog.get_by_role("switch", name="开启自动清理").click()
+    await auto_dialog.get_by_label("清理间隔").select_option("7")
+    await auto_dialog.get_by_label("已完成").check()
+    await auto_dialog.get_by_role("button", name="保存设置").click()
+    await auto_dialog.wait_for(state="detached")
+    await shot(page, "04b-events-cleanup.png")
 
     # 设置：横向 tab（账号与安全在第一个）+ IP 合并卡片 + 通知折叠/展开 + 回调 + 关于
     await page.locator("aside").get_by_role("button", name="设置").click()
@@ -378,7 +467,7 @@ async def run_main_flow(browser, origin: str) -> None:
         "关于与版本",
     ]
     assert await tabs.nth(0).get_attribute("aria-selected") == "true"
-    await page.get_by_text("v0.1.6 · 会话仅保存在本机").wait_for()
+    await page.get_by_text("v0.1.7 · 会话仅保存在本机").wait_for()
 
     # 账号与安全：默认只显示当前用户名 / 修改密码 / 退出当前登录；改密码表单默认收起
     await page.get_by_text("当前用户名").wait_for()
@@ -402,6 +491,7 @@ async def run_main_flow(browser, origin: str) -> None:
     await page.get_by_role("button", name="编辑", exact=True).click()
     username_input = page.locator("#account-username")
     assert await username_input.input_value() == "admin"
+    await assert_right_aligned(page.get_by_role("button", name="保存用户名"), "保存用户名")
     await username_input.fill("bad name")
     await page.get_by_role("button", name="保存用户名").click()
     await page.get_by_role("alert").filter(has_text="用户名只能包含字母、数字").first.wait_for()
@@ -421,7 +511,7 @@ async def run_main_flow(browser, origin: str) -> None:
     await page.get_by_role("button", name="保存用户名").click()
     await page.locator("aside").get_by_text("admin", exact=True).wait_for()
 
-    # IP 检测与更新：合并为一张卡片、网页端 3 列一行；删除可信 IP 上限与会话保活卡片
+    # IP 检测与更新：行式设置项（左侧标签、右侧控件），无解释段落
     await page.get_by_role("tab", name="IP 检测与更新").click()
     await page.get_by_label("IP 检测间隔").wait_for()
     await page.get_by_label("Cookie 保活间隔").wait_for()
@@ -430,11 +520,9 @@ async def run_main_flow(browser, origin: str) -> None:
     assert "可信 IP 上限" not in ip_text and "会话保活" not in ip_text
     assert "检测到 IP 变化后自动更新可信 IP" not in ip_text
     assert "定期用已保存的会话访问管理后台" not in ip_text
-    ip_grid_cols = await page.locator("main div.grid").filter(
-        has=page.get_by_label("IP 检测间隔")
-    ).first.evaluate("el => getComputedStyle(el).gridTemplateColumns.split(' ').length")
-    assert ip_grid_cols == 3, f"IP 设置控件应排成 3 列，实际 {ip_grid_cols}"
+    assert "定期查询本机公网出口 IP 并交叉验证。" not in ip_text
     await page.get_by_label("IP 检测间隔").select_option("300")
+    await assert_right_aligned(page.get_by_role("button", name="保存设置"), "IP 保存设置")
     await settle(page)
     await shot(page, "05a-settings-ip.png")
 
@@ -450,6 +538,37 @@ async def run_main_flow(browser, origin: str) -> None:
     # 回调地址按当前访问地址拼接
     callback_url_input = page.locator("#notify-callback-url")
     assert await callback_url_input.input_value() == origin + "/api/wecom/callback"
+
+    # 输入框外不再有解释段落；精简后的提示放进 placeholder
+    notify_html = await page.content()
+    for removed in (
+        "企业微信管理后台「我的企业」页面底部可查看。",
+        "用于发送通知的企业微信自建应用 ID。",
+        "Secret 只写不读：保存后不会在任何页面或接口回显",
+        "多个成员用 | 分隔；@all 表示应用可见范围内的全部成员。",
+        "Token 只写不读：保存后不会在任何页面或接口回显",
+        "必须是 43 位 Base64 字符（A–Z、a–z、0–9、+、/），同样只写不读",
+        "配置企业微信「接收消息」回调后，登录需要短信验证码时可直接在企业微信里回复",
+        "登录需要短信验证码时，请直接回复「#123456」",
+        "登录二维码过期（约 115 秒）后会自动重新生成并再次推送",
+        "检测到未登录或 Cookie 失效时，自动通过企业微信自建应用消息把登录二维码推送给你",
+    ):
+        assert removed not in notify_html, f"通知设置仍出现已删除的解释文字：{removed}"
+    assert await page.locator("#notify-corpid").get_attribute("placeholder") == "ww…，在「我的企业」页面底部查看"
+    assert await page.locator("#notify-agent-id").get_attribute("placeholder") == "用于发送通知的自建应用 ID，如 1000002"
+    assert await page.locator("#notify-secret").get_attribute("placeholder") == "只写不读，填入应用 Secret"
+    assert (
+        await page.locator("#notify-touser").get_attribute("placeholder")
+        == "多个成员用 | 分隔；@all 表示全部可见成员"
+    )
+    assert (
+        await page.locator("#notify-callback-token").get_attribute("placeholder")
+        == "只写不读，企业微信后台设置的 Token（字母数字）"
+    )
+    assert (
+        await page.locator("#notify-callback-aes-key").get_attribute("placeholder")
+        == "43 位 Base64 字符（只写不读）"
+    )
 
     notify_secret = "demo-secret-value-123"
     callback_token = "DemoCallbackToken123"
@@ -468,6 +587,8 @@ async def run_main_flow(browser, origin: str) -> None:
     await page.get_by_role("button", name="隐藏 Secret").click()
     assert await secret_input.get_attribute("type") == "password"
 
+    # 发送测试消息按钮右对齐
+    await assert_right_aligned(page.get_by_role("button", name="发送测试消息"), "发送测试消息")
     # 有未保存修改时点测试发送 → 提示先保存
     await page.get_by_role("button", name="发送测试消息").click()
     await page.get_by_text("请先保存通知设置，再发送测试消息").first.wait_for()
@@ -547,19 +668,19 @@ async def run_main_flow(browser, origin: str) -> None:
     callback_aes_input = page.locator("#notify-callback-aes-key")
     await wait_until(
         lambda: secret_input.evaluate(
-            "el => el.placeholder === '已配置，留空保持不变' && el.value === ''"
+            "el => el.placeholder === '已配置，留空保持不变（只写不读）' && el.value === ''"
         ),
         message="Secret 输入框已清空并提示已配置",
     )
     await wait_until(
         lambda: callback_token_input.evaluate(
-            "el => el.placeholder === '已配置，留空保持不变' && el.value === ''"
+            "el => el.placeholder === '已配置，留空保持不变（只写不读）' && el.value === ''"
         ),
         message="回调 Token 输入框已清空并提示已配置",
     )
     await wait_until(
         lambda: callback_aes_input.evaluate(
-            "el => el.placeholder === '已配置，留空保持不变' && el.value === ''"
+            "el => el.placeholder === '已配置，留空保持不变（只写不读）' && el.value === ''"
         ),
         message="回调 EncodingAESKey 输入框已清空并提示已配置",
     )
@@ -626,8 +747,9 @@ async def run_main_flow(browser, origin: str) -> None:
     assert "企业微信通知测试：测试消息已发送" in events_text
     assert notify_secret not in events_text
 
-    # 关于与版本 tab：手动「检查更新」仍为最新
+    # 关于与版本 tab：手动「检查更新」仍为最新（操作按钮右对齐）
     await page.get_by_role("tab", name="关于与版本").click()
+    await assert_right_aligned(page.get_by_role("button", name="检查更新"), "检查更新")
     await page.get_by_text("已是最新版本").first.wait_for(timeout=10000)
     await page.get_by_role("button", name="检查更新").click()
     await page.get_by_text("已是最新版本").first.wait_for()
@@ -674,6 +796,7 @@ async def run_main_flow(browser, origin: str) -> None:
     assert await page.locator("#pw-current").count() == 0
     await page.get_by_role("button", name="修改密码", exact=True).click()
     await page.locator("#pw-current").wait_for()
+    await assert_right_aligned(page.get_by_role("button", name="保存新密码"), "保存新密码")
 
     # 客户端校验：新密码太短
     await page.get_by_label("当前密码", exact=True).fill(DEFAULT_PASSWORD)
@@ -890,7 +1013,7 @@ async def run_update_scene(browser, origin: str) -> None:
 
     await login_ui(page, origin)
     await page.get_by_text("发现新版本 v9.9.9").first.wait_for(timeout=10000)
-    await page.get_by_text("v0.1.6").first.wait_for()
+    await page.get_by_text("v0.1.7").first.wait_for()
     await settle(page, 500)
     await shot(page, "17-update-banner.png")
 
@@ -898,7 +1021,7 @@ async def run_update_scene(browser, origin: str) -> None:
     await page.locator("aside").get_by_role("button", name="设置").click()
     await page.get_by_role("heading", name="设置").wait_for()
     await page.get_by_role("tab", name="关于与版本").click()
-    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.6）").wait_for()
+    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.7）").wait_for()
     release_link = page.get_by_role("link", name="查看 Release", exact=True)
     assert (
         await release_link.get_attribute("href")
@@ -906,7 +1029,7 @@ async def run_update_scene(browser, origin: str) -> None:
     )
     await page.get_by_role("button", name="检查更新").click()
     await page.wait_for_timeout(500)
-    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.6）").wait_for()
+    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.7）").wait_for()
     await settle(page, 200)
     await shot(page, "18-settings-about-update.png")
 
@@ -950,7 +1073,7 @@ async def run_update_ghcr_scene(browser, origin: str) -> None:
 
     await login_ui(page, origin)
     await page.get_by_text("发现新版本 v0.2.0").first.wait_for(timeout=10000)
-    await page.get_by_text("v0.1.6").first.wait_for()
+    await page.get_by_text("v0.1.7").first.wait_for()
     # 回退模式下没有 Release 说明与发布时间，前端仍要正常展示且不报错
     assert await page.get_by_text("Release 说明").count() == 0
     assert await page.get_by_text("发布于").count() == 0
@@ -966,7 +1089,7 @@ async def run_update_ghcr_scene(browser, origin: str) -> None:
     await page.locator("aside").get_by_role("button", name="设置").click()
     await page.get_by_role("heading", name="设置").wait_for()
     await page.get_by_role("tab", name="关于与版本").click()
-    await page.get_by_text("发现新版本 v0.2.0（当前 v0.1.6）").wait_for()
+    await page.get_by_text("发现新版本 v0.2.0（当前 v0.1.7）").wait_for()
     about_link = page.get_by_role("link", name="查看 Release", exact=True)
     assert (
         await about_link.get_attribute("href")

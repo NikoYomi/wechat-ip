@@ -6,7 +6,7 @@ import time
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool, StrictInt, StrictStr
 
 from .app_ids import (
     MAX_BATCH_APPS,
@@ -16,6 +16,7 @@ from .app_ids import (
 )
 from .auth import COOKIE_NAME, AuthError
 from .db import VALID_LEVELS, DuplicateAppError
+from .event_cleanup import validate_cleanup_scope
 from .login import LoginFlowError
 from .notify import load_notify_config, public_notify_settings
 from .scheduler import BusyError
@@ -108,6 +109,16 @@ class SettingsPatchBody(BaseModel):
     keepalive_interval: int | None = None
     auto_update: bool | None = None
     notify: NotifyPatchBody | None = None
+
+
+class EventCleanupRunBody(BaseModel):
+    scope: StrictStr
+
+
+class EventCleanupSettingsBody(BaseModel):
+    enabled: StrictBool | None = None
+    interval_days: StrictInt | None = None
+    scope: StrictStr | None = None
 
 
 def _settings_payload(app) -> dict:
@@ -417,6 +428,49 @@ def list_events(
     db = request.app.state.db
     effective_level = level if level in VALID_LEVELS else None
     return db.list_events(limit=limit, level=effective_level)
+
+
+def _event_cleanup_payload(app) -> dict:
+    """自动清理设置 + 各范围当前日志条数 + 下次自动清理时间。"""
+    scheduler = app.state.scheduler
+    db = app.state.db
+    return {
+        "settings": scheduler.event_cleanup_settings(),
+        "counts": {"all": db.count_events("all"), "done": db.count_events("done")},
+        "next_cleanup_at": scheduler.next_event_cleanup_at,
+    }
+
+
+@router.get("/events/cleanup")
+def get_event_cleanup(request: Request) -> dict:
+    return _event_cleanup_payload(request.app)
+
+
+@router.patch("/events/cleanup")
+def patch_event_cleanup(request: Request, body: EventCleanupSettingsBody) -> dict:
+    """保存自动清理设置（enabled / interval_days / scope），持久化到数据库。"""
+    data = body.model_dump(exclude_none=True)
+    if not data:
+        raise HTTPException(
+            status_code=400, detail="请提供要修改的字段：enabled、interval_days 或 scope"
+        )
+    try:
+        request.app.state.scheduler.apply_event_cleanup_settings(data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _event_cleanup_payload(request.app)
+
+
+@router.post("/events/cleanup")
+def run_event_cleanup(request: Request, body: EventCleanupRunBody) -> dict:
+    """立即清理日志：scope=all（全部）或 done（已完成，保留 warning / error）。"""
+    try:
+        scope = validate_cleanup_scope(body.scope)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    result = request.app.state.scheduler.run_event_cleanup(auto=False, scope=scope)
+    result.update(_event_cleanup_payload(request.app))
+    return result
 
 
 # ---------- 设置 ----------

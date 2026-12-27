@@ -13,6 +13,13 @@ from urllib.parse import urlparse
 
 from .config import Settings
 from .db import Database
+from .event_cleanup import (
+    EventCleanupSettings,
+    load_event_cleanup_settings,
+    scope_label,
+    validate_cleanup_scope,
+    validate_event_cleanup_patch,
+)
 from .ip_service import IpDetection, IpDetector, ips_changed
 from .wecom import SessionCheckInconclusive, SessionExpiredError, UpdateResult, scrub_message
 
@@ -44,21 +51,29 @@ class Scheduler:
         automation,
         settings: Settings,
         now: Callable[[], float] = time.time,
+        cleanup_interval_seconds: float | None = None,
     ) -> None:
         self.db = db
         self.detector = detector
         self.automation = automation
         self.settings = settings
         self.now = now
+        # 仅供测试注入：覆盖自动清理间隔（秒）；生产环境按设置的天数计算
+        self._cleanup_interval_seconds = cleanup_interval_seconds
 
         self._run_lock = asyncio.Lock()
         self._running = False
         self._ip_task: asyncio.Task | None = None
         self._keepalive_task: asyncio.Task | None = None
+        self._cleanup_task: asyncio.Task | None = None
         self._wake_ip = asyncio.Event()
         self._wake_keepalive = asyncio.Event()
+        self._wake_cleanup = asyncio.Event()
         self.next_ip_check_at: float | None = None
         self.next_keepalive_at: float | None = None
+        self.next_event_cleanup_at: float | None = None
+        self._cleanup_next_run: float | None = None
+        self.event_cleanup: EventCleanupSettings = load_event_cleanup_settings(db)
         # 会话失效（未登录/过期/更新时被重定向登录页）时的回调，由通知模块挂载
         self.on_session_invalid: Callable[[], Any] | None = None
         # IP 变化且更新流程结束后的回调（通知模块据此推送「IP 已变化并更新完成」）
@@ -118,6 +133,41 @@ class Scheduler:
         self.db.add_event("info", "system", "设置已更新，新的定时间隔已生效", ts=self.now())
         return self.effective_settings()
 
+    # ---------- 事件日志自动清理 ----------
+    def _cleanup_interval(self) -> float:
+        if self._cleanup_interval_seconds is not None:
+            return max(0.05, float(self._cleanup_interval_seconds))
+        return self.event_cleanup.interval_days * 86400
+
+    def event_cleanup_settings(self) -> dict:
+        return self.event_cleanup.to_dict()
+
+    def apply_event_cleanup_settings(self, patch: dict) -> dict:
+        """校验并保存自动清理设置（kv 表 event_cleanup），重启/升级后保持。"""
+        next_settings = validate_event_cleanup_patch(self.event_cleanup, patch)
+        self.db.set_kv("event_cleanup", next_settings.to_dict())
+        self.event_cleanup = next_settings
+        self._cleanup_next_run = None
+        self._wake_cleanup.set()
+        state = "已开启" if next_settings.enabled else "已关闭"
+        self.db.add_event(
+            "info",
+            "system",
+            f"自动清理日志设置已更新：{state}，每 {next_settings.interval_days} 天，"
+            f"范围：{scope_label(next_settings.scope)}",
+            ts=self.now(),
+        )
+        return self.event_cleanup.to_dict()
+
+    def run_event_cleanup(self, *, auto: bool = False, scope: str | None = None) -> dict:
+        """按范围清理日志并记录一条事件（auto=True 为定时任务触发）。"""
+        target = validate_cleanup_scope(self.event_cleanup.scope if scope is None else scope)
+        deleted = self.db.delete_events(target)
+        prefix = "已自动清理" if auto else "已清理"
+        message = f"{prefix} {deleted} 条日志（范围：{scope_label(target)}）"
+        self.db.add_event("info", "system", message, ts=self.now())
+        return {"ok": True, "deleted": deleted, "scope": target, "message": message}
+
     # ---------- 生命周期 ----------
     @property
     def is_running(self) -> bool:
@@ -133,14 +183,19 @@ class Scheduler:
         self._running = True
         self._wake_ip.clear()
         self._wake_keepalive.clear()
+        self._wake_cleanup.clear()
         self._ip_task = asyncio.create_task(self._ip_loop())
         self._keepalive_task = asyncio.create_task(self._keepalive_loop())
+        self._cleanup_task = asyncio.create_task(self._cleanup_loop())
 
     async def stop(self) -> None:
         self._running = False
-        tasks = [t for t in (self._ip_task, self._keepalive_task) if t is not None]
+        tasks = [
+            t for t in (self._ip_task, self._keepalive_task, self._cleanup_task) if t is not None
+        ]
         self._ip_task = None
         self._keepalive_task = None
+        self._cleanup_task = None
         for task in tasks:
             task.cancel()
         for task in tasks:
@@ -148,6 +203,8 @@ class Scheduler:
                 await task
         self.next_ip_check_at = None
         self.next_keepalive_at = None
+        self.next_event_cleanup_at = None
+        self._cleanup_next_run = None
 
     async def _ip_loop(self) -> None:
         next_run = self.now()
@@ -205,6 +262,43 @@ class Scheduler:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("定时保活异常: %s", scrub_message(str(exc), 150))
             next_run = self.now() + self.keepalive_interval
+
+    async def _cleanup_loop(self) -> None:
+        """按设置的天数定期清理事件日志（关闭时等待设置变更唤醒）。"""
+        while self._running:
+            settings = self.event_cleanup
+            if not settings.enabled:
+                self.next_event_cleanup_at = None
+                self._cleanup_next_run = None
+                await self._wake_cleanup.wait()
+                self._wake_cleanup.clear()
+                continue
+            next_run = self._cleanup_next_run
+            if next_run is None:
+                next_run = self.now() + self._cleanup_interval()
+                self._cleanup_next_run = next_run
+            self.next_event_cleanup_at = next_run
+            delay = max(0.0, next_run - self.now())
+            try:
+                if delay > 0:
+                    await asyncio.wait_for(self._wake_cleanup.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
+            if not self._running:
+                break
+            woken = self._wake_cleanup.is_set()
+            self._wake_cleanup.clear()
+            if woken:
+                # 设置已更新：按新设置重新计时
+                self._cleanup_next_run = None
+                continue
+            if self.now() < next_run - 0.05:
+                continue
+            try:
+                self.run_event_cleanup(auto=True)
+            except Exception as exc:  # noqa: BLE001 - 循环不能因单次异常退出
+                logger.warning("定时清理日志异常: %s", scrub_message(str(exc), 150))
+            self._cleanup_next_run = self.now() + self._cleanup_interval()
 
     # ---------- 任务 ----------
     async def _acquire(self) -> None:
