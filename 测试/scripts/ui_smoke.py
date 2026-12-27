@@ -26,6 +26,9 @@ SHOTS = ROOT / "测试" / "screenshots"
 SHOTS.mkdir(parents=True, exist_ok=True)
 
 QR_ALT = "企业微信管理后台登录二维码，请使用企业微信扫码"
+DEFAULT_PASSWORD = "admin123456"
+# 主流程在设置页把密码改成它，随后同进程的移动端流程要用新密码登录
+SMOKE_NEW_PASSWORD = "SmokePass#2026"
 
 
 def find_browser() -> str | None:
@@ -81,8 +84,12 @@ async def demo_server(
                 if time.monotonic() > deadline:
                     raise RuntimeError("演示服务启动超时")
                 await asyncio.sleep(0.2)
-        # 等调度器完成启动后的首轮检测
+        # 等调度器完成启动后的首轮检测（/api/status 需要登录：先用默认账号登录一次）
         async with httpx.AsyncClient(base_url=origin) as client:
+            login = await client.post(
+                "/api/auth/login", json={"username": "admin", "password": DEFAULT_PASSWORD}
+            )
+            assert login.status_code == 200, f"演示服务默认账号登录失败：{login.text}"
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
                 status = (await client.get("/api/status")).json()
@@ -105,15 +112,34 @@ async def demo_server(
 def attach_error_collectors(page) -> list[str]:
     errors: list[str] = []
 
+    expected_401 = (
+        "/api/auth/login",  # 故意输错密码/旧密码
+        "/api/status",  # 「会话被踢 → 401 自动回登录页」场景中轮询/加载触发的 401
+        "/api/apps",
+        "/api/events",
+        "/api/version",
+        "/api/settings",
+    )
+
+    def url_path(url: str) -> str:
+        return url.split("?", 1)[0]
+
     def is_expected_bad_input(url: str, status: int = 400) -> bool:
-        # 冒烟流程中会故意提交一次非法应用地址，预期得到 400
-        return status == 400 and url.endswith("/api/apps")
+        # 预期内的错误：非法应用地址（400）、改密码故意输错当前密码（400）；
+        # 登录流程故意用错密码/旧密码、会话被踢后的 401
+        if status == 400 and url_path(url).endswith(("/api/apps", "/api/auth/password")):
+            return True
+        if status == 401 and any(url_path(url).endswith(path) for path in expected_401):
+            return True
+        return False
 
     def on_console(message):
         if message.type != "error":
             return
-        url = (message.location or {}).get("url", "")
-        if "status of 400" in message.text and url.endswith("/api/apps"):
+        url = url_path((message.location or {}).get("url", ""))
+        if "status of 400" in message.text and url.endswith(("/api/apps", "/api/auth/password")):
+            return
+        if "status of 401" in message.text and any(url.endswith(path) for path in expected_401):
             return
         errors.append(f"console.error: {message.text}")
 
@@ -146,6 +172,25 @@ async def shot(page, name: str, *, full_page: bool = True) -> None:
     print(f"  ✓ 截图 测试/screenshots/{name}")
 
 
+async def login_ui(
+    page,
+    origin: str,
+    username: str = "admin",
+    password: str = DEFAULT_PASSWORD,
+    *,
+    goto_path: str = "/",
+    expect_heading: str = "总览",
+) -> None:
+    """打开页面 → 在登录页输入账号密码 → 登录成功进入应用（默认等总览标题）。"""
+    await page.goto(origin + goto_path, wait_until="networkidle")
+    await page.get_by_role("heading", name="登录管理面板").wait_for()
+    await page.get_by_label("用户名", exact=True).fill(username)
+    await page.get_by_label("密码", exact=True).fill(password)
+    await page.get_by_role("button", name="登录", exact=True).click()
+    if expect_heading:
+        await page.get_by_role("heading", name=expect_heading).wait_for()
+
+
 async def no_horizontal_scroll(page, label: str) -> None:
     overflow = await page.evaluate(
         "() => document.documentElement.scrollWidth - document.documentElement.clientWidth"
@@ -159,7 +204,29 @@ async def run_main_flow(browser, origin: str) -> None:
     page = await ctx.new_page()
     errors = attach_error_collectors(page)
 
+    # 登录页：未登录访问任何页面都会显示登录页（暗色 / 错误提示 / 亮色 / 回车提交）
     await page.goto(origin + "/", wait_until="networkidle")
+    await page.get_by_role("heading", name="登录管理面板").wait_for()
+    await settle(page, 400)
+    await no_horizontal_scroll(page, "桌面登录页")
+    await shot(page, "00a-login-dark.png", full_page=False)
+
+    await page.get_by_label("用户名", exact=True).fill("admin")
+    await page.get_by_label("密码", exact=True).fill("wrong-password")
+    await page.get_by_role("button", name="登录", exact=True).click()
+    await page.get_by_role("alert").filter(has_text="用户名或密码错误").wait_for()
+    await settle(page, 200)
+    await shot(page, "00b-login-error.png", full_page=False)
+
+    await page.get_by_role("button", name="切换为亮色主题").click()
+    await page.wait_for_timeout(400)
+    await shot(page, "00c-login-light.png", full_page=False)
+    await page.get_by_role("button", name="切换为暗色主题").click()
+    await page.wait_for_timeout(250)
+
+    # 正确密码 + 回车提交
+    await page.get_by_label("密码", exact=True).fill(DEFAULT_PASSWORD)
+    await page.get_by_label("密码", exact=True).press("Enter")
     await page.get_by_role("heading", name="总览").wait_for()
     await page.get_by_text("203.0.113.25").first.wait_for()
     await settle(page, 600)
@@ -258,7 +325,7 @@ async def run_main_flow(browser, origin: str) -> None:
     await page.get_by_role("heading", name="设置").wait_for()
     # 关于与版本：mock GitHub 返回 v0.1.0 = 当前版本
     await page.get_by_text("已是最新版本").first.wait_for(timeout=10000)
-    await page.get_by_text("v0.1.2 · 会话仅保存在本机").wait_for()
+    await page.get_by_text("v0.1.3 · 会话仅保存在本机").wait_for()
     await settle(page)
     await shot(page, "05-settings.png")
     await page.get_by_label("IP 检测间隔").select_option("300")
@@ -299,6 +366,10 @@ async def run_main_flow(browser, origin: str) -> None:
     assert notify_secret not in await page.content(), "页面上出现了 Secret 明文"
 
     async with httpx.AsyncClient(base_url=origin) as client:
+        login_res = await client.post(
+            "/api/auth/login", json={"username": "admin", "password": DEFAULT_PASSWORD}
+        )
+        assert login_res.status_code == 200
         settings_res = await client.get("/api/settings")
         settings = settings_res.json()
         assert notify_secret not in settings_res.text, "设置接口回显了 Secret"
@@ -317,6 +388,10 @@ async def run_main_flow(browser, origin: str) -> None:
     await page.get_by_role("button", name="发送测试消息").click()
     await page.get_by_text("测试消息已发送，请在企业微信中查看。").wait_for()
     async with httpx.AsyncClient(base_url=origin) as client:
+        login_res = await client.post(
+            "/api/auth/login", json={"username": "admin", "password": DEFAULT_PASSWORD}
+        )
+        assert login_res.status_code == 200
         events_text = (await client.get("/api/events?limit=50")).text
     assert "企业微信通知测试：测试消息已发送" in events_text
     assert notify_secret not in events_text
@@ -349,8 +424,8 @@ async def run_main_flow(browser, origin: str) -> None:
     await page.get_by_role("button", name="关闭登录窗口").click()
     await dialog.wait_for(state="detached")
 
-    # 退出登录的二次确认（只确认出现后取消）
-    await page.get_by_role("button", name="退出登录").click()
+    # 退出企业微信托管会话的二次确认（只确认出现后取消；与网页登录退出是两件事）
+    await page.get_by_role("button", name="退出企业微信登录").click()
     await page.get_by_role("button", name="确认退出").wait_for()
     await page.get_by_role("button", name="取消").click()
 
@@ -358,6 +433,56 @@ async def run_main_flow(browser, origin: str) -> None:
         return await page.get_by_role("button", name="确认退出").count() == 0
 
     await wait_until(confirm_exit_gone, message="取消退出后恢复")
+
+    # ---------- 网页登录鉴权：设置页改密码 → 侧边栏退出 → 旧密码失效/新密码登录并回到原页面 ----------
+    await page.locator("aside").get_by_role("button", name="设置").click()
+    await page.get_by_role("heading", name="设置").wait_for()
+    await page.get_by_text("账号与安全").wait_for()
+    await page.get_by_text("当前用户名").wait_for()
+
+    # 客户端校验：新密码太短
+    await page.get_by_label("当前密码", exact=True).fill(DEFAULT_PASSWORD)
+    await page.get_by_label("新密码", exact=True).fill("short7")
+    await page.get_by_label("确认新密码", exact=True).fill("short7")
+    await page.get_by_role("button", name="修改密码").click()
+    await page.get_by_role("alert").filter(has_text="新密码长度至少 8 位").wait_for()
+
+    # 服务端校验：当前密码错误
+    await page.get_by_label("当前密码", exact=True).fill("wrong-current")
+    await page.get_by_label("新密码", exact=True).fill(SMOKE_NEW_PASSWORD)
+    await page.get_by_label("确认新密码", exact=True).fill(SMOKE_NEW_PASSWORD)
+    await page.get_by_role("button", name="修改密码").click()
+    await page.get_by_role("alert").filter(has_text="当前密码不正确").wait_for()
+
+    # 正确修改密码：当前会话保持登录
+    await page.get_by_label("当前密码", exact=True).fill(DEFAULT_PASSWORD)
+    await page.get_by_role("button", name="修改密码").click()
+    await page.get_by_role("status").filter(has_text="密码已修改，当前会话保持登录").wait_for()
+    await settle(page, 300)
+    await shot(page, "05d-settings-password.png")
+
+    # 侧边栏退出登录 → 回到登录页
+    await page.locator("aside").get_by_role("button", name="退出登录").click()
+    await page.get_by_role("heading", name="登录管理面板").wait_for()
+    await page.get_by_text("已退出登录").wait_for()
+
+    # 未登录直接访问 #/apps 仍显示登录页；登录后回到原来想访问的页面
+    await page.goto(origin + "/#/apps", wait_until="networkidle")
+    await page.get_by_role("heading", name="登录管理面板").wait_for()
+    await page.get_by_label("用户名", exact=True).fill("admin")
+    await page.get_by_label("密码", exact=True).fill(DEFAULT_PASSWORD)
+    await page.get_by_role("button", name="登录", exact=True).click()
+    await page.get_by_role("alert").filter(has_text="用户名或密码错误").wait_for()
+    await page.get_by_label("密码", exact=True).fill(SMOKE_NEW_PASSWORD)
+    await page.get_by_role("button", name="登录", exact=True).click()
+    await page.get_by_role("heading", name="应用管理").wait_for()
+
+    # 会话被踢（Cookie 清掉后继续操作触发 401）→ 自动回到登录页并提示
+    await ctx.clear_cookies()
+    await page.locator("aside").get_by_role("button", name="事件日志").click()
+    await page.get_by_role("heading", name="登录管理面板").wait_for()
+    await page.get_by_text("登录已过期，请重新登录").wait_for()
+    await shot(page, "00e-login-session-expired.png", full_page=False)
 
     assert not errors, f"桌面主流程出现浏览器错误：{errors}"
     await ctx.close()
@@ -383,7 +508,15 @@ async def run_mobile_flow(browser, origin: str) -> None:
     page = await ctx.new_page()
     errors = attach_error_collectors(page)
 
+    # 移动端登录页（主流程已把密码改为 SMOKE_NEW_PASSWORD，同一演示服务进程）
     await page.goto(origin + "/#/dashboard", wait_until="networkidle")
+    await page.get_by_role("heading", name="登录管理面板").wait_for()
+    await settle(page, 400)
+    await no_horizontal_scroll(page, "移动端登录页")
+    await shot(page, "00d-mobile-login.png", full_page=False)
+    await page.get_by_label("用户名", exact=True).fill("admin")
+    await page.get_by_label("密码", exact=True).fill(SMOKE_NEW_PASSWORD)
+    await page.get_by_role("button", name="登录", exact=True).click()
     await page.get_by_role("heading", name="总览").wait_for()
     await page.get_by_text("203.0.113.25").first.wait_for()
     await settle(page, 500)
@@ -421,8 +554,7 @@ async def run_captcha_scene(browser, origin: str) -> None:
     page = await ctx.new_page()
     errors = attach_error_collectors(page)
 
-    await page.goto(origin + "/#/dashboard", wait_until="networkidle")
-    await page.get_by_role("heading", name="总览").wait_for()
+    await login_ui(page, origin, goto_path="/#/dashboard")
     await page.get_by_role("button", name="重新扫码").click()
     await page.get_by_role("dialog").wait_for()
     code_input = page.locator("#captcha-code")
@@ -456,8 +588,7 @@ async def run_expired_scene(browser, origin: str) -> None:
     page = await ctx.new_page()
     errors = attach_error_collectors(page)
 
-    await page.goto(origin + "/#/dashboard", wait_until="networkidle")
-    await page.get_by_role("heading", name="总览").wait_for()
+    await login_ui(page, origin, goto_path="/#/dashboard")
     await page.get_by_role("button", name="重新扫码").click()
     await page.get_by_role("dialog").wait_for()
     await page.get_by_text("二维码已过期").wait_for()
@@ -479,8 +610,7 @@ async def run_expired_session_scene(browser, origin: str) -> None:
     page = await ctx.new_page()
     errors = attach_error_collectors(page)
 
-    await page.goto(origin + "/", wait_until="networkidle")
-    await page.get_by_role("heading", name="总览").wait_for()
+    await login_ui(page, origin)
     banner = page.get_by_role("alert").filter(has_text="登录已失效，请重新扫码")
     await banner.wait_for()
     # 启用通知时告警条说明二维码已通过企业微信推送
@@ -515,17 +645,16 @@ async def run_update_scene(browser, origin: str) -> None:
     page = await ctx.new_page()
     errors = attach_error_collectors(page)
 
-    await page.goto(origin + "/", wait_until="networkidle")
-    await page.get_by_role("heading", name="总览").wait_for()
+    await login_ui(page, origin)
     await page.get_by_text("发现新版本 v9.9.9").first.wait_for(timeout=10000)
-    await page.get_by_text("v0.1.2").first.wait_for()
+    await page.get_by_text("v0.1.3").first.wait_for()
     await settle(page, 500)
     await shot(page, "17-update-banner.png")
 
     # 设置 → 关于与版本：显示更新信息与 Release 链接
     await page.locator("aside").get_by_role("button", name="设置").click()
     await page.get_by_role("heading", name="设置").wait_for()
-    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.2）").wait_for()
+    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.3）").wait_for()
     release_link = page.get_by_role("link", name="查看 Release", exact=True)
     assert (
         await release_link.get_attribute("href")
@@ -533,7 +662,7 @@ async def run_update_scene(browser, origin: str) -> None:
     )
     await page.get_by_role("button", name="检查更新").click()
     await page.wait_for_timeout(500)
-    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.2）").wait_for()
+    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.3）").wait_for()
     await settle(page, 200)
     await shot(page, "18-settings-about-update.png")
 
@@ -555,8 +684,7 @@ async def run_update_scene(browser, origin: str) -> None:
     ctx2 = await browser.new_context(viewport={"width": 1440, "height": 1000}, locale="zh-CN")
     page2 = await ctx2.new_page()
     errors2 = attach_error_collectors(page2)
-    await page2.goto(origin + "/", wait_until="networkidle")
-    await page2.get_by_role("heading", name="总览").wait_for()
+    await login_ui(page2, origin)
     await page2.get_by_text("发现新版本 v9.9.9").first.wait_for(timeout=10000)
     await page2.get_by_role("button", name="忽略此版本").click()
     await wait_until(lambda: _no_update_banner(page2), message="忽略此版本后横幅消失")
@@ -576,10 +704,9 @@ async def run_update_ghcr_scene(browser, origin: str) -> None:
     page = await ctx.new_page()
     errors = attach_error_collectors(page)
 
-    await page.goto(origin + "/", wait_until="networkidle")
-    await page.get_by_role("heading", name="总览").wait_for()
+    await login_ui(page, origin)
     await page.get_by_text("发现新版本 v0.2.0").first.wait_for(timeout=10000)
-    await page.get_by_text("v0.1.2").first.wait_for()
+    await page.get_by_text("v0.1.3").first.wait_for()
     # 回退模式下没有 Release 说明与发布时间，前端仍要正常展示且不报错
     assert await page.get_by_text("Release 说明").count() == 0
     assert await page.get_by_text("发布于").count() == 0
@@ -594,7 +721,7 @@ async def run_update_ghcr_scene(browser, origin: str) -> None:
     # 设置 → 关于与版本：无备注也正常显示
     await page.locator("aside").get_by_role("button", name="设置").click()
     await page.get_by_role("heading", name="设置").wait_for()
-    await page.get_by_text("发现新版本 v0.2.0（当前 v0.1.2）").wait_for()
+    await page.get_by_text("发现新版本 v0.2.0（当前 v0.1.3）").wait_for()
     about_link = page.get_by_role("link", name="查看 Release", exact=True)
     assert (
         await about_link.get_attribute("href")

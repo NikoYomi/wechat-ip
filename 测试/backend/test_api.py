@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -22,6 +23,7 @@ pytestmark = pytest.mark.asyncio
 
 @asynccontextmanager
 async def make_api(tmp_path, *, detection=None, session_cookie: str | None = None, **setting_overrides):
+    setting_overrides.setdefault("pbkdf2_iterations", 1000)
     settings = Settings(
         data_dir=tmp_path / "data", scheduler_enabled=False, **setting_overrides
     )
@@ -49,6 +51,11 @@ async def make_api(tmp_path, *, detection=None, session_cookie: str | None = Non
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # 登录鉴权上线后，现有 API 测试统一先用默认账号登录（鉴权专项测试见 test_auth.py）
+            login_res = await client.post(
+                "/api/auth/login", json={"username": "admin", "password": "admin123456"}
+            )
+            assert login_res.status_code == 200, login_res.text
             yield SimpleNamespace(
                 app=app,
                 client=client,
@@ -351,9 +358,10 @@ class TestIpApi:
 
     async def test_events_endpoint_filters_and_limits(self, tmp_path):
         async with make_api(tmp_path) as env:
-            env.db.add_event("info", "ip", "info-1", ts=1.0)
-            env.db.add_event("error", "update", "error-1", ts=2.0)
-            env.db.add_event("warning", "ip", "warn-1", ts=3.0)
+            base = time.time() + 10  # 晚于登录事件，保证排序只受这三条影响
+            env.db.add_event("info", "ip", "info-1", ts=base)
+            env.db.add_event("error", "update", "error-1", ts=base + 1)
+            env.db.add_event("warning", "ip", "warn-1", ts=base + 2)
 
             all_events = (await env.client.get("/api/events?limit=2")).json()
             assert [e["message"] for e in all_events] == ["warn-1", "error-1"]
@@ -362,7 +370,8 @@ class TestIpApi:
             assert [e["message"] for e in errors] == ["error-1"]
 
             bad_level = (await env.client.get("/api/events?level=hacker")).json()
-            assert len(bad_level) == 3  # 忽略未知 level，返回全部
+            messages = {e["message"] for e in bad_level}
+            assert {"info-1", "error-1", "warn-1"} <= messages  # 忽略未知 level，返回全部
 
 
 class TestLoginApi:

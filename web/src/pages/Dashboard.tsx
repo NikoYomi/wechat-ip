@@ -401,7 +401,7 @@ export function Dashboard({
                     variant="ghost"
                     onClick={() => setConfirmLogout(true)}
                     icon={<IconLogOut className="h-4 w-4" />}
-                    aria-label="退出登录"
+                    aria-label="退出企业微信登录"
                     className="shrink-0 px-3"
                   >
                     退出

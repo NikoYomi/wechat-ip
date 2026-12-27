@@ -26,6 +26,13 @@ services:
       # WECHATIP_SOURCE_TIMEOUT: "6"             # 单个 IP 查询源超时（秒）
       # WECHATIP_LOGIN_QR_TTL: "115"             # 登录二维码有效期（秒）
       # WECHATIP_HEADLESS: "1"                   # 无头模式（1/0）
+      # ---- 网页登录鉴权 ----
+      # WECHATIP_USERNAME: "admin"              # 网页登录用户名（只能环境变量设置，页面只读）
+      # WECHATIP_PASSWORD: ""                   # 初始密码（仅在未保存过密码哈希时生效；默认初始密码 admin123456）
+      # WECHATIP_SESSION_TTL: "604800"          # 登录会话有效期（秒，默认 7 天）
+      # WECHATIP_AUTH_MAX_FAILS: "5"            # 连续登录失败多少次后锁定
+      # WECHATIP_AUTH_LOCK_SECONDS: "300"       # 锁定时长（秒）
+      # WECHATIP_PBKDF2_ITERATIONS: "300000"    # 密码哈希迭代次数
       # WECHATIP_PAGE_TIMEOUT: "45"              # 页面加载等待预算（秒，弱性能 NAS 可加大；超时重试一次）
       # WECHATIP_ACTION_TIMEOUT: "15"            # 单个页面动作等待（配置入口/编辑框/保存后弹窗关闭，秒）
       # WECHATIP_WECOM_ORIGIN: "https://work.weixin.qq.com"

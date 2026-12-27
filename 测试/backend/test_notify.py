@@ -122,6 +122,7 @@ async def notify_api_env(
         data_dir=tmp_path / "data",
         scheduler_enabled=False,
         wecom_api_origin=mock_origin,
+        pbkdf2_iterations=1000,
     )
     kwargs.update(overrides)
     settings = Settings(**kwargs)
@@ -153,6 +154,10 @@ async def notify_api_env(
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            login_res = await client.post(
+                "/api/auth/login", json={"username": "admin", "password": "admin123456"}
+            )
+            assert login_res.status_code == 200, login_res.text
             yield SimpleNamespace(
                 app=app,
                 client=client,

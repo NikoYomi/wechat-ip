@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 
 from .app_ids import (
@@ -13,6 +13,7 @@ from .app_ids import (
     parse_app_inputs,
     split_app_input,
 )
+from .auth import COOKIE_NAME, AuthError
 from .db import VALID_LEVELS, DuplicateAppError
 from .login import LoginFlowError
 from .notify import load_notify_config, public_notify_settings
@@ -35,6 +36,52 @@ class AppPatchBody(BaseModel):
 
 class CaptchaBody(BaseModel):
     code: str
+
+
+class LoginBody(BaseModel):
+    username: str
+    password: str
+
+
+class ChangePasswordBody(BaseModel):
+    current_password: str
+    new_password: str
+    confirm_password: str | None = None
+
+
+def _client_ip(request: Request) -> str:
+    """客户端 IP：优先取反向代理的 X-Forwarded-For 首项，否则直连地址（仅用于限流）。"""
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        first = forwarded.split(",", 1)[0].strip()
+        if first:
+            return first
+    return request.client.host if request.client else "unknown"
+
+
+def _is_https_request(request: Request) -> bool:
+    proto = request.headers.get("x-forwarded-proto")
+    if proto:
+        return proto.split(",", 1)[0].strip().lower() == "https"
+    return request.url.scheme == "https"
+
+
+def _current_token(request: Request) -> str | None:
+    return request.cookies.get(COOKIE_NAME)
+
+
+def _require_session(request: Request) -> tuple[str, str, float]:
+    """需要已登录的接口里使用：返回 (token, username, expires_at)，未登录抛 401。"""
+    token = _current_token(request)
+    auth = getattr(request.app.state, "auth", None)
+    info = auth.validate_token(token) if auth is not None else None
+    if info is None:
+        raise HTTPException(
+            status_code=401,
+            detail="未登录或登录已过期，请重新登录",
+            headers={"WWW-Authenticate": "Cookie"},
+        )
+    return token or "", info[0], info[1]
 
 
 class NotifyPatchBody(BaseModel):
@@ -324,6 +371,97 @@ async def test_notify(request: Request) -> dict:
             detail="请先填写并保存：" + "、".join(cfg.missing_fields()) + " 后再发送测试消息",
         )
     return await notify.test_notify()
+
+
+# ---------- 登录鉴权 ----------
+@router.get("/auth/me")
+def auth_me(request: Request) -> dict:
+    """当前登录状态（公开接口，未登录返回 authenticated=false 而不是 401）。"""
+    token = _current_token(request)
+    auth = getattr(request.app.state, "auth", None)
+    info = auth.validate_token(token) if auth is not None else None
+    if info is None:
+        return {"authenticated": False, "username": None, "expires_at": None}
+    return {"authenticated": True, "username": info[0], "expires_at": info[1]}
+
+
+@router.post("/auth/login")
+def auth_login(request: Request, response: Response, body: LoginBody) -> dict:
+    state = request.app.state
+    auth = state.auth
+    ip = _client_ip(request)
+    result = auth.login(body.username, body.password, ip)
+    if not result.ok:
+        if result.retry_after:
+            raise HTTPException(
+                status_code=429,
+                detail=result.error or "登录失败次数过多，请稍后再试",
+                headers={"Retry-After": str(result.retry_after)},
+            )
+        state.db.add_event(
+            "warning", "login", "管理员登录失败：用户名或密码错误", ts=time.time()
+        )
+        raise HTTPException(status_code=401, detail=result.error or "用户名或密码错误")
+    # Cookie：HttpOnly + SameSite=Lax + Path=/；HTTP 内网部署不强制 Secure，
+    # 检测到 HTTPS（直连或反代 X-Forwarded-Proto=https）时才加 Secure。
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=result.token or "",
+        max_age=state.settings.session_ttl,
+        httponly=True,
+        samesite="lax",
+        path="/",
+        secure=_is_https_request(request),
+    )
+    state.db.add_event(
+        "success", "login", f"管理员 {result.username} 登录成功", ts=time.time()
+    )
+    # 注意：token 只通过 Set-Cookie 下发，不出现在 JSON 响应体里
+    return {"ok": True, "username": result.username, "expires_at": result.expires_at}
+
+
+@router.post("/auth/logout")
+def auth_logout(request: Request, response: Response) -> dict:
+    state = request.app.state
+    token = _current_token(request)
+    auth = getattr(state, "auth", None)
+    removed = auth.logout(token) if auth is not None else False
+    response.delete_cookie(
+        COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request),
+    )
+    if removed:
+        state.db.add_event("info", "login", "管理员已退出登录（网页会话）", ts=time.time())
+    return {"ok": True}
+
+
+@router.post("/auth/password")
+def auth_change_password(request: Request, body: ChangePasswordBody) -> dict:
+    state = request.app.state
+    token, username, _ = _require_session(request)
+    try:
+        revoked = state.auth.change_password(
+            body.current_password,
+            body.new_password,
+            body.confirm_password,
+            keep_token=token,
+        )
+    except AuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    state.db.add_event(
+        "success",
+        "login",
+        f"管理员 {username} 修改了登录密码（其它 {revoked} 个会话已失效）",
+        ts=time.time(),
+    )
+    return {
+        "ok": True,
+        "message": "密码已修改，当前会话保持登录，其它已登录会话已失效",
+        "revoked_sessions": revoked,
+    }
 
 
 # ---------- 版本检查 ----------

@@ -103,7 +103,7 @@ class TestVersionHelpers:
         assert get_version() == "0.9.9"
         monkeypatch.setenv("WECHATIP_VERSION", "")
         # 未覆盖时取安装包元数据（与 pyproject 对齐的当前版本）
-        assert get_version() == "0.1.2"
+        assert get_version() == "0.1.3"
 
     def test_tail_exported_urls(self):
         assert DEFAULT_UPDATE_URL.endswith("/repos/NikoYomi/wechat-ip/releases/latest")
@@ -310,6 +310,7 @@ class TestVersionApi:
     async def _client(self, tmp_path, update_url, **overrides):
         from wechatip.main import create_app
 
+        overrides.setdefault("pbkdf2_iterations", 1000)
         settings = Settings(
             data_dir=tmp_path / "data",
             scheduler_enabled=False,
@@ -325,10 +326,14 @@ class TestVersionApi:
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                login_res = await client.post(
+                    "/api/auth/login", json={"username": "admin", "password": "admin123456"}
+                )
+                assert login_res.status_code == 200
                 res = await client.get("/api/version")
                 assert res.status_code == 200
                 data = res.json()
-                assert data["current"] == "0.1.2"
+                assert data["current"] == "0.1.3"
                 assert data["latest"] == "0.2.0"
                 assert data["has_update"] is True
                 assert data["error"] == ""
@@ -352,10 +357,14 @@ class TestVersionApi:
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                login_res = await client.post(
+                    "/api/auth/login", json={"username": "admin", "password": "admin123456"}
+                )
+                assert login_res.status_code == 200
                 res = await client.get("/api/version")
                 assert res.status_code == 200
                 data = res.json()
-                assert data["current"] == "0.1.2"
+                assert data["current"] == "0.1.3"
                 assert data["latest"] == ""
                 assert data["has_update"] is False
                 assert "500" in data["error"]
@@ -368,6 +377,10 @@ class TestVersionApi:
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                login_res = await client.post(
+                    "/api/auth/login", json={"username": "admin", "password": "admin123456"}
+                )
+                assert login_res.status_code == 200
                 data = (await client.get("/api/version")).json()
                 assert data["current"] == "0.9.0"
                 assert data["has_update"] is False
@@ -626,6 +639,7 @@ class TestVersionApiGhcr:
     async def _app(self, tmp_path, github_server, ghcr_server, **overrides):
         from wechatip.main import create_app
 
+        overrides.setdefault("pbkdf2_iterations", 1000)
         settings = Settings(
             data_dir=tmp_path / "data",
             scheduler_enabled=False,
@@ -644,10 +658,14 @@ class TestVersionApiGhcr:
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                login_res = await client.post(
+                    "/api/auth/login", json={"username": "admin", "password": "admin123456"}
+                )
+                assert login_res.status_code == 200
                 res = await client.get("/api/version")
                 assert res.status_code == 200
                 data = res.json()
-                assert data["current"] == "0.1.2"
+                assert data["current"] == "0.1.3"
                 assert data["latest"] == "0.2.0"
                 assert data["has_update"] is True
                 assert data["release_url"] == "https://github.com/NikoYomi/wechat-ip/releases"
@@ -663,6 +681,10 @@ class TestVersionApiGhcr:
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                login_res = await client.post(
+                    "/api/auth/login", json={"username": "admin", "password": "admin123456"}
+                )
+                assert login_res.status_code == 200
                 res = await client.get("/api/version")
                 assert res.status_code == 200
                 assert token not in res.text
@@ -682,6 +704,10 @@ class TestVersionApiGhcr:
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                login_res = await client.post(
+                    "/api/auth/login", json={"username": "admin", "password": "admin123456"}
+                )
+                assert login_res.status_code == 200
                 res = await client.get("/api/version")
                 data = res.json()
                 assert token not in res.text

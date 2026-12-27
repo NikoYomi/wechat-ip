@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .api import router as api_router
+from .auth import COOKIE_NAME, AuthService
 from .browser import BrowserManager
 from .config import Settings
 from .db import Database
@@ -36,6 +37,7 @@ def create_app(
     notifier=None,
     notify_poll_interval: float = 0.5,
     version_checker: VersionChecker | None = None,
+    auth_clock=None,
     start_scheduler: bool | None = None,
 ) -> FastAPI:
     """构造应用。
@@ -49,6 +51,9 @@ def create_app(
     async def lifespan(app: FastAPI):
         settings.data_dir.mkdir(parents=True, exist_ok=True)
         db = Database(settings.db_path)
+        # 网页登录鉴权：首次启动时用初始密码（WECHATIP_PASSWORD 或默认 admin123456）生成哈希
+        auth = AuthService(settings, db, now=auth_clock or time.time)
+        auth.ensure_initialized()
         session = SessionStore(settings.session_path)
         current_session_status = db.get_kv("session_status")
         if session.exists():
@@ -108,6 +113,7 @@ def create_app(
 
         app.state.settings = settings
         app.state.db = db
+        app.state.auth = auth
         app.state.session = session
         app.state.browser = browser
         app.state.automation = actual_automation
@@ -137,13 +143,45 @@ def create_app(
 
     app = FastAPI(
         title="WeChatIP",
-        version="0.1.0",
+        version=get_version(),
         lifespan=lifespan,
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",
         redoc_url=None,
     )
     app.include_router(api_router)
+
+    def _is_public_path(path: str) -> bool:
+        """无需登录即可访问：健康检查、/api/auth/* 与所有非 /api 的静态前端资源（登录页需要）。"""
+        if path == "/api/health":
+            return True
+        if path.startswith("/api/auth/"):
+            return True
+        return not path.startswith("/api/")
+
+    @app.middleware("http")
+    async def require_auth(request, call_next):
+        """除公开路径外，所有 /api/* 都需要有效登录会话，否则 401 JSON。
+
+        非 /api 页面由前端 SPA 守卫处理（未登录时显示登录页）；/api/auth/logout 与
+        /api/auth/password 在各自路由内校验会话。
+        """
+        path = request.url.path
+        if _is_public_path(path):
+            return await call_next(request)
+        auth = getattr(app.state, "auth", None)
+        token = request.cookies.get(COOKIE_NAME)
+        info = auth.validate_token(token) if auth is not None else None
+        if info is None:
+            response = JSONResponse(
+                {"detail": "未登录或登录已过期，请重新登录"}, status_code=401
+            )
+            response.headers["WWW-Authenticate"] = "Cookie"
+            if token:
+                response.delete_cookie(COOKIE_NAME, path="/")
+            return response
+        request.state.username = info[0]
+        return await call_next(request)
 
     @app.middleware("http")
     async def capture_site_origin(request, call_next):

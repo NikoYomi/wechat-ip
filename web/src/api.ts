@@ -41,6 +41,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     res = await fetch(`/api${path}`, {
       method,
       headers,
+      credentials: "same-origin",
       body: body === undefined ? undefined : JSON.stringify(body),
       signal,
     });
@@ -58,6 +59,14 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       }
     } catch {
       /* 响应不是 JSON，使用默认文案 */
+    }
+    if (
+      res.status === 401 &&
+      !path.startsWith("/auth/login") &&
+      !path.startsWith("/auth/me")
+    ) {
+      // 登录过期 / 会话被踢：通知 App 回到登录页（保留当前 hash，登录后回到原页面）
+      unauthorizedHandler?.();
     }
     throw new ApiError(detail, res.status);
   }
@@ -85,7 +94,47 @@ export interface NotifyTestResult {
   message: string;
 }
 
+export interface AuthMe {
+  authenticated: boolean;
+  username: string | null;
+  expires_at: number | null;
+}
+
+export interface AuthLoginResult {
+  ok: boolean;
+  username: string;
+  expires_at: number;
+}
+
+export interface ChangePasswordResult {
+  ok: boolean;
+  message: string;
+  revoked_sessions: number;
+}
+
+export interface ChangePasswordPayload {
+  current_password: string;
+  new_password: string;
+  confirm_password: string;
+}
+
+let unauthorizedHandler: (() => void) | null = null;
+
+/** 注册「会话失效（401）」回调：App 用它自动回到登录页。 */
+export function setUnauthorizedHandler(handler: (() => void) | null) {
+  unauthorizedHandler = handler;
+}
+
 export const api = {
+  authMe: () => request<AuthMe>("/auth/me"),
+  authLogin: (username: string, password: string) =>
+    request<AuthLoginResult>("/auth/login", {
+      method: "POST",
+      body: { username, password },
+    }),
+  authLogout: () => request<{ ok: boolean }>("/auth/logout", { method: "POST" }),
+  changePassword: (payload: ChangePasswordPayload) =>
+    request<ChangePasswordResult>("/auth/password", { method: "POST", body: payload }),
   status: () => request<StatusResponse>("/status"),
   apps: () => request<AppRecord[]>("/apps"),
   addApp: (input: string) => request<AppRecord>("/apps", { method: "POST", body: { input } }),

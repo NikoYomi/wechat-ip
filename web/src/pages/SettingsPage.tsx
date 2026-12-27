@@ -1,8 +1,9 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 
 import { api, errorMessage, type NotifyTestResult, type SettingsPatch } from "../api";
 import { useToast } from "../components/Toast";
-import { Button, Card, PageHeader, StatusPill, Toggle, type Tone } from "../components/ui";
+import { Button, Card, InlineError, PageHeader, StatusPill, Toggle, type Tone } from "../components/ui";
+import { validatePasswordChange } from "../authValidation";
 import { formatDateTime } from "../format";
 import {
   IconAlertTriangle,
@@ -13,9 +14,12 @@ import {
   IconEye,
   IconEyeOff,
   IconInfo,
+  IconLock,
+  IconLogOut,
   IconRefresh,
   IconSend,
   IconShieldCheck,
+  IconUser,
 } from "../icons";
 import type { NotifySettingsInfo, StatusResponse, VersionInfo } from "../types";
 
@@ -98,12 +102,16 @@ export function SettingsPage({
   versionInfo,
   versionLoading,
   onCheckVersion,
+  username,
+  onLogoutAuth,
 }: {
   status: StatusResponse;
   onChanged: () => Promise<void>;
   versionInfo: VersionInfo | null;
   versionLoading: boolean;
   onCheckVersion: (force?: boolean) => Promise<void>;
+  username: string;
+  onLogoutAuth: () => void;
 }) {
   const pushToast = useToast();
   const settings = status.settings;
@@ -117,6 +125,44 @@ export function SettingsPage({
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<NotifyTestResult | null>(null);
+  // 修改登录密码
+  const [pwCurrent, setPwCurrent] = useState("");
+  const [pwNew, setPwNew] = useState("");
+  const [pwConfirm, setPwConfirm] = useState("");
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [pwSaving, setPwSaving] = useState(false);
+  const [pwError, setPwError] = useState<string | null>(null);
+  const [pwSuccess, setPwSuccess] = useState<string | null>(null);
+
+  const handlePasswordSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const invalid = validatePasswordChange(pwCurrent, pwNew, pwConfirm);
+    if (invalid) {
+      setPwError(invalid);
+      setPwSuccess(null);
+      return;
+    }
+    setPwSaving(true);
+    setPwError(null);
+    setPwSuccess(null);
+    try {
+      const res = await api.changePassword({
+        current_password: pwCurrent,
+        new_password: pwNew,
+        confirm_password: pwConfirm,
+      });
+      setPwCurrent("");
+      setPwNew("");
+      setPwConfirm("");
+      setShowNewPassword(false);
+      setPwSuccess(res.message || "密码已修改，当前会话保持登录，其它已登录会话已失效");
+      pushToast("success", "密码已修改");
+    } catch (err) {
+      setPwError(errorMessage(err));
+    } finally {
+      setPwSaving(false);
+    }
+  };
 
   useEffect(() => {
     setIpInterval(settings.ip_check_interval);
@@ -499,6 +545,167 @@ export function SettingsPage({
           {dirty ? "有未保存的修改" : "当前设置已生效"}
         </span>
       </div>
+
+      <Card className="p-5 sm:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight text-ink">
+              <IconUser className="h-4 w-4 text-ink-muted" />
+              账号与安全
+            </h2>
+            <p className="mt-1 text-xs text-ink-muted">当前登录账号与网页登录密码管理。</p>
+          </div>
+        </div>
+
+        <div className="mt-5 grid gap-4 sm:grid-cols-2">
+          <div className="space-y-1.5">
+            <p className="block text-sm font-medium text-ink">当前用户名</p>
+            <div className="flex h-11 items-center gap-2 rounded-xl border border-line bg-surface-raised px-3.5 text-sm text-ink">
+              <IconUser className="h-4 w-4 text-ink-muted" />
+              <span className="font-medium">{username}</span>
+              <span className="ml-auto text-xs text-ink-faint">只读</span>
+            </div>
+            <p className="text-xs text-ink-muted">
+              用户名由环境变量{" "}
+              <code className="rounded bg-ink/5 px-1 py-0.5 font-mono text-[11px]">
+                WECHATIP_USERNAME
+              </code>{" "}
+              设置，不能在页面修改。
+            </p>
+          </div>
+          <div className="space-y-1.5">
+            <p className="block text-sm font-medium text-ink">退出网页登录</p>
+            <Button
+              variant="danger"
+              onClick={onLogoutAuth}
+              icon={<IconLogOut className="h-4 w-4" />}
+            >
+              退出当前登录
+            </Button>
+            <p className="text-xs text-ink-muted">
+              退出后需要重新输入用户名和密码才能访问本页面（不会影响已保存的企业微信托管会话）。
+            </p>
+          </div>
+        </div>
+
+        <form
+          onSubmit={handlePasswordSubmit}
+          className="mt-5 space-y-3 border-t border-line pt-5"
+          noValidate
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-ink">
+                <IconLock className="h-4 w-4 text-ink-muted" />
+                修改登录密码
+              </h3>
+              <p className="mt-0.5 text-xs text-ink-muted">
+                需先输入当前密码；新密码至少 8 位。修改成功后当前会话保持登录，其它已登录会话立即失效。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowNewPassword((prev) => !prev)}
+              aria-label={showNewPassword ? "隐藏新密码" : "显示新密码"}
+              aria-pressed={showNewPassword}
+              className="focus-ring inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs text-ink-muted transition-colors hover:bg-ink/5 hover:text-ink"
+            >
+              {showNewPassword ? (
+                <IconEyeOff className="h-4 w-4" />
+              ) : (
+                <IconEye className="h-4 w-4" />
+              )}
+              {showNewPassword ? "隐藏密码" : "显示密码"}
+            </button>
+          </div>
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div className="space-y-1.5">
+              <label htmlFor="pw-current" className="block text-sm font-medium text-ink">
+                当前密码
+              </label>
+              <input
+                id="pw-current"
+                name="current_password"
+                type={showNewPassword ? "text" : "password"}
+                autoComplete="current-password"
+                spellCheck={false}
+                placeholder="请输入当前密码"
+                value={pwCurrent}
+                onChange={(event) => {
+                  setPwCurrent(event.target.value);
+                  setPwError(null);
+                  setPwSuccess(null);
+                }}
+                className={inputClass}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label htmlFor="pw-new" className="block text-sm font-medium text-ink">
+                新密码
+              </label>
+              <input
+                id="pw-new"
+                name="new_password"
+                type={showNewPassword ? "text" : "password"}
+                autoComplete="new-password"
+                spellCheck={false}
+                placeholder="至少 8 位"
+                value={pwNew}
+                onChange={(event) => {
+                  setPwNew(event.target.value);
+                  setPwError(null);
+                  setPwSuccess(null);
+                }}
+                aria-describedby="pw-new-help"
+                className={inputClass}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label htmlFor="pw-confirm" className="block text-sm font-medium text-ink">
+                确认新密码
+              </label>
+              <input
+                id="pw-confirm"
+                name="confirm_password"
+                type={showNewPassword ? "text" : "password"}
+                autoComplete="new-password"
+                spellCheck={false}
+                placeholder="再次输入新密码"
+                value={pwConfirm}
+                onChange={(event) => {
+                  setPwConfirm(event.target.value);
+                  setPwError(null);
+                  setPwSuccess(null);
+                }}
+                className={inputClass}
+              />
+            </div>
+          </div>
+          <p id="pw-new-help" className="text-xs text-ink-muted">
+            密码只在服务端保存加盐哈希（PBKDF2-HMAC-SHA256），不会明文落盘，也不会出现在日志或接口响应中。
+          </p>
+          {pwError ? <InlineError>{pwError}</InlineError> : null}
+          {pwSuccess ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-start gap-2 rounded-xl border border-ok/30 bg-ok/10 px-3 py-2 text-sm text-ok"
+            >
+              <IconCheckCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span className="[overflow-wrap:anywhere]">{pwSuccess}</span>
+            </div>
+          ) : null}
+          <Button
+            type="submit"
+            variant="secondary"
+            loading={pwSaving}
+            disabled={pwSaving || (!pwCurrent && !pwNew && !pwConfirm)}
+            icon={<IconLock className="h-4 w-4" />}
+          >
+            修改密码
+          </Button>
+        </form>
+      </Card>
 
       <Card className="p-5 sm:p-6">
         <div className="flex flex-wrap items-start justify-between gap-3">

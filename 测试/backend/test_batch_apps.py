@@ -99,7 +99,9 @@ class TestParseAppInputs:
 
 @asynccontextmanager
 async def make_batch_api(tmp_path):
-    settings = Settings(data_dir=tmp_path / "data", scheduler_enabled=False)
+    settings = Settings(
+        data_dir=tmp_path / "data", scheduler_enabled=False, pbkdf2_iterations=1000
+    )
     db = Database(settings.db_path)
     session = SessionStore(settings.session_path)
     detector = FakeDetector()
@@ -115,6 +117,10 @@ async def make_batch_api(tmp_path):
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            login_res = await client.post(
+                "/api/auth/login", json={"username": "admin", "password": "admin123456"}
+            )
+            assert login_res.status_code == 200, login_res.text
             yield SimpleNamespace(app=app, client=client, db=db)
     db.close()
 

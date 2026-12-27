@@ -35,6 +35,21 @@ CREATE TABLE IF NOT EXISTS events (
     message TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events (ts DESC, id DESC);
+CREATE TABLE IF NOT EXISTS auth_password (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    algo TEXT NOT NULL,
+    iterations INTEGER NOT NULL,
+    salt_hex TEXT NOT NULL,
+    hash_hex TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    token_hash TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions (expires_at);
 """
 
 VALID_LEVELS = ("info", "success", "warning", "error")
@@ -207,6 +222,80 @@ class Database:
             )
             self._conn.commit()
         return event_id
+
+    # ---------- 登录鉴权：密码哈希记录 / 会话 ----------
+    def get_password_record(self) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM auth_password WHERE id = 1").fetchone()
+        return dict(row) if row else None
+
+    def set_password_record(
+        self,
+        *,
+        algo: str,
+        iterations: int,
+        salt_hex: str,
+        hash_hex: str,
+        updated_at: float,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO auth_password (id, algo, iterations, salt_hex, hash_hex, updated_at) "
+                "VALUES (1, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET algo = excluded.algo, "
+                "iterations = excluded.iterations, salt_hex = excluded.salt_hex, "
+                "hash_hex = excluded.hash_hex, updated_at = excluded.updated_at",
+                (algo, int(iterations), salt_hex, hash_hex, updated_at),
+            )
+            self._conn.commit()
+
+    def add_session(
+        self, token_hash: str, username: str, created_at: float, expires_at: float
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO auth_sessions (token_hash, username, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?)",
+                (token_hash, username, created_at, expires_at),
+            )
+            self._conn.commit()
+
+    def get_session(self, token_hash: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM auth_sessions WHERE token_hash = ?", (token_hash,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_session(self, token_hash: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,)
+            )
+            self._conn.commit()
+        return cur.rowcount > 0
+
+    def delete_sessions_except(self, token_hash: str) -> int:
+        """删除除指定 token_hash 之外的所有会话（改密码后让其它会话失效）。"""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM auth_sessions WHERE token_hash != ?", (token_hash,)
+            )
+            self._conn.commit()
+        return int(cur.rowcount)
+
+    def delete_expired_sessions(self, now: float) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM auth_sessions WHERE expires_at <= ?", (now,)
+            )
+            self._conn.commit()
+        return int(cur.rowcount)
+
+    def count_sessions(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) AS n FROM auth_sessions").fetchone()
+        return int(row["n"]) if row else 0
 
     def list_events(self, limit: int = 100, level: str | None = None) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), MAX_EVENTS))

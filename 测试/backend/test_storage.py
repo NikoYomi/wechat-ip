@@ -118,6 +118,53 @@ class TestSettings:
         assert settings.page_timeout == 45.0
         assert settings.action_timeout == 15.0
 
+    def test_auth_env_defaults(self):
+        settings = Settings.from_env({})
+        assert settings.username == "admin"
+        assert settings.initial_password == "admin123456"
+        assert settings.session_ttl == 7 * 24 * 3600
+        assert settings.auth_max_fails == 5
+        assert settings.auth_lock_seconds == 300
+        assert settings.pbkdf2_iterations == 300_000
+
+    def test_auth_env_overrides(self):
+        settings = Settings.from_env(
+            {
+                "WECHATIP_USERNAME": "  boss  ",
+                "WECHATIP_PASSWORD": "InitPass#2024",
+                "WECHATIP_SESSION_TTL": "3600",
+                "WECHATIP_AUTH_MAX_FAILS": "8",
+                "WECHATIP_AUTH_LOCK_SECONDS": "120",
+                "WECHATIP_PBKDF2_ITERATIONS": "150000",
+            }
+        )
+        assert settings.username == "boss"
+        assert settings.initial_password == "InitPass#2024"
+        assert settings.session_ttl == 3600
+        assert settings.auth_max_fails == 8
+        assert settings.auth_lock_seconds == 120
+        assert settings.pbkdf2_iterations == 150000
+        # 空 WECHATIP_PASSWORD 回退默认初始密码
+        assert Settings.from_env({"WECHATIP_PASSWORD": ""}).initial_password == "admin123456"
+
+    def test_auth_env_invalid_values_raise(self):
+        # 空 WECHATIP_USERNAME 回退默认 admin（不报错）
+        assert Settings.from_env({"WECHATIP_USERNAME": ""}).username == "admin"
+        for env in (
+            {"WECHATIP_USERNAME": "bad user"},
+            {"WECHATIP_USERNAME": "a" * 65},
+            {"WECHATIP_PASSWORD": "short7!"},
+            {"WECHATIP_PASSWORD": "x" * 129},
+            {"WECHATIP_SESSION_TTL": "60"},
+            {"WECHATIP_SESSION_TTL": "99999999"},
+            {"WECHATIP_AUTH_MAX_FAILS": "1"},
+            {"WECHATIP_AUTH_MAX_FAILS": "99"},
+            {"WECHATIP_AUTH_LOCK_SECONDS": "5"},
+            {"WECHATIP_PBKDF2_ITERATIONS": "500"},
+        ):
+            with pytest.raises(ValueError):
+                Settings.from_env(env)
+
     def test_page_and_action_timeout_overrides_and_validation(self):
         settings = Settings.from_env(
             {"WECHATIP_PAGE_TIMEOUT": "60", "WECHATIP_ACTION_TIMEOUT": "20"}

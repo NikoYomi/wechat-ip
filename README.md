@@ -11,7 +11,7 @@
 
 > 替代 MoviePilot 插件 DynamicWeChat：不再需要反复人工扫码，登录失效会在页面上显著提示（并可通过企业微信应用消息推送二维码）；所有静态资源本地化，单容器部署；支持版本检查与 GitHub Actions 自动构建 GHCR 镜像。
 
-当前版本：**v0.1.2**（版本号单一来源为 `pyproject.toml`，见「版本检查与更新」）。
+当前版本：**v0.1.3**（版本号单一来源为 `pyproject.toml`，见「版本检查与更新」）。
 
 <p align="center">
   <img src="测试/screenshots/01-dashboard-dark.png" alt="总览（暗色）" width="49%" />
@@ -35,10 +35,11 @@
   5. 每个应用记录最近一次成功/失败、时间与中文原因。
 - **多应用管理 + 批量添加**：支持粘贴完整应用管理页地址（`...#apps/modApiApp/1000002`）或纯应用 ID（`1000002`）自动规范化；**一次可输入多个**（英文/中文逗号、分号、顿号、空格或换行分隔），一次提交全部添加（最多 50 个），重复的自动跳过并提示、无效项逐条报告具体原因（不会因为一个坏的导致全部失败）；可添加、启用/停用、删除。
 - **弱性能设备适配**：页面就绪判定结合 URL（`/wework_admin/frame` 且非 loginpage）+ 关键选择器/正文文字轮询（一出现即继续），页面等待默认 45 秒（`WECHATIP_PAGE_TIMEOUT`）且超时自动重试一次（同 URL 用 `reload` 真正重新加载）；失败消息附带诊断（URL 的 host+path#hash（去掉 query）、页面标题、正文前 80 字，不含 Cookie/Token）；保活校验超时按「未完成」处理，不误判登录失效、不误触发通知；保存后弹窗等待同时监听错误提示，出错立即返回原因。
-- **手动操作**：「立即检测 IP」「立即更新可信 IP」「刷新二维码」「退出登录」；手动与定时任务互斥，冲突返回 409，不会并发打架。
+- **手动操作**：「立即检测 IP」「立即更新可信 IP」「刷新二维码」；「退出企业微信登录」清除服务端保存的企业微信托管会话；「退出登录」（网页鉴权）退出当前网页登录；手动与定时任务互斥，冲突返回 409，不会并发打架。
 - **企业微信登录失效通知**：配置企业微信自建应用的 corpid / AgentId / Secret / 接收人后，一旦检测到未登录或 Cookie 失效，自动启动扫码登录流程，把该次登录二维码（图片消息）和文字提示（带 `?login=1` 网页链接）**直接推送到企业微信**；二维码过期自动重新生成并再次推送（默认最多连续 5 次、最小间隔 30 秒，可配）；扫码后需要短信验证码会推送提醒；登录成功会推送「已恢复保活」。Secret 只写不读，任何接口/页面都不回显。详见[企业微信登录失效通知](#企业微信登录失效通知)。
 - **版本检查 / 检查更新**：总览等页面在有新版本时显示「发现新版本 vX」提示（当前版本 → 最新版本、发布时间、Release 说明、前往 GitHub 查看），支持「忽略此版本」（localStorage）与「本次不再提醒」（sessionStorage）；「设置 → 关于与版本」可显示当前版本并手动检查更新。检查失败不打扰正常使用。**仓库为 Private 时**：可用 `WECHATIP_GITHUB_TOKEN` 读取 GitHub Release；未配置 token 且匿名 GitHub API 返回 404 时，自动回退到公开的 GHCR 镜像标签列表（`ghcr.io/v2/<repo>/tags/list`）判定最新版本（无 Release 说明/发布时间）。详见[版本检查与更新](#版本检查与更新)。
 - **事件日志**：记录登录、IP 检测、可信 IP 更新、企业微信通知、系统设置等事件（保留最近 500 条），前端可按级别筛选。
+- **登录鉴权（v0.1.3 起）**：未登录访问任何页面都会显示中文登录页（暗/亮主题、移动端可用，回车提交、错误有明确提示、登录后回到原来想访问的页面）；登录后侧边栏/设置页可「退出登录」，会话过期或被踢时任意 API 401 会自动回到登录页。用户名由环境变量 `WECHATIP_USERNAME` 指定（默认 `admin`，页面不可修改）；默认密码 `admin123456` 开箱即用，可在「设置 → 账号与安全」修改（需当前密码，新密码 ≥ 8 位；**改密码后当前会话保持、其它已登录会话全部失效**）；密码只存 PBKDF2-HMAC-SHA256 加盐哈希；登录失败按 IP/账号限流防爆破。详见[登录与访问控制](#登录与访问控制)。
 - **精致前端**：深色（默认）/亮色双主题、响应式（手机 / 平板 / 桌面）、键盘可达、可见焦点环、`prefers-reduced-motion` 降级、无任何外部 CDN（图标内联 SVG，拉丁字体本地打包，中文走系统字体栈）。
 - **轻量部署**：单个 Docker 容器，后端 FastAPI + SQLite（标准库 sqlite3）+ 单个复用的无头 Chromium（仅 `chromium-headless-shell`），前端构建为 400KB 左右的静态资源由后端托管；GitHub Actions 自动构建并推送 GHCR 镜像（`ghcr.io/nikoyomi/wechat-ip`），NAS 上 `docker compose pull && docker compose up -d` 即可升级。
 
@@ -56,10 +57,11 @@ FastAPI（uvicorn，端口 8723）
   ├── wecom.py        Playwright 自动化：校验会话、保活、更新并回读确认可信 IP（慢页面等待/重试/诊断）
   ├── notify.py       企业微信应用消息：配置校验（Secret 只写不读）+ WeCom API 客户端（httpx）+ 登录失效通知协调器
   ├── version.py      版本号（pyproject / WECHATIP_VERSION）+ GitHub Releases 检查（可选 token；私有仓库 404 回退 GHCR 镜像标签；5 分钟成功缓存 / 1 分钟失败缓存）
+  ├── auth.py         网页登录鉴权：PBKDF2 加盐密码哈希、随机会话 token（库存哈希）、登录失败限流
   ├── browser.py      单个 Chromium 实例懒启动、跨任务复用，任务间用独立 BrowserContext 隔离
   ├── ip_service.py   纯逻辑：IPv4 解析、可信 IP 合并/淘汰、多源交叉验证
   ├── session.py      会话文件原子写（0600），cookie 只存在这里
-  └── db.py           SQLite：kv 状态 / apps / events
+  └── db.py           SQLite：kv 状态 / apps / events / auth_password / auth_sessions
 ```
 
 ### 会话与保活
@@ -91,6 +93,35 @@ FastAPI（uvicorn，端口 8723）
 ### IP 来源与交叉验证
 
 默认并发查询：`myip.ipip.net`、`ddns.oray.com/checkip`、`ip.3322.net`、`4.ipw.cn`（以上来自旧插件）、`api.ipify.org`、`icanhazip.com`（备选）。所有源都查，不随机跳过；按结果集合分组投票，≥2 票一致优先，票数并列时取配置顺序靠前的来源；全部失败则本次检测失败并保留上次 IP。可用 `WECHATIP_IP_SOURCES` 自定义。
+
+---
+
+## 登录与访问控制
+
+从 **v0.1.3** 起 WeChatIP 自带登录鉴权，防止内网中其它设备直接打开页面操作。
+
+### 账号与默认密码
+
+| 项 | 值 |
+|---|---|
+| 默认用户名 | `admin`（**只能**用环境变量 `WECHATIP_USERNAME` 修改；页面/设置里仅只读展示，没有修改入口） |
+| 默认密码 | `admin123456`（**首次部署直接可用**；**登录后请尽快在「设置 → 账号与安全」修改**） |
+| 初始密码覆盖（可选） | `WECHATIP_PASSWORD`（≥ 8 位）：**仅在还没有自定义/初始哈希时**用于首次初始化；一旦初始化（无论用默认还是该环境变量），之后改环境变量不再影响已保存密码 |
+| 修改密码 | 「设置 → 账号与安全」：当前密码 + 新密码（≥ 8 位）+ 确认新密码。当前会话保持登录，**其它已登录会话全部失效**；新密码成为唯一有效密码，旧密码/默认密码不再可用 |
+| 退出登录 | 侧边栏底部（桌面）/「设置 → 账号与安全 → 退出当前登录」/移动端顶栏图标；仅退出当前网页登录，不影响已保存的企业微信托管会话（“退出企业微信登录”在总览的登录会话卡片里） |
+| 忘记密码 | 停止容器后删除密码记录即可回退到初始/默认密码，再启动即可用 `admin`/初始密码登录：
+`docker compose run --rm --entrypoint python wechatip -c "import sqlite3; c=sqlite3.connect('/app/data/wechatip.db'); c.execute('DELETE FROM auth_password'); c.execute('DELETE FROM auth_sessions'); c.commit()"`（数据卷 `./data` 里的其它状态不受影响） |
+
+### 密码与会话的安全实现
+
+- 密码哈希：**PBKDF2-HMAC-SHA256 + 16 字节随机盐**（默认 300,000 次迭代，`WECHATIP_PBKDF2_ITERATIONS` 可调），存储于 SQLite `auth_password` 表（`algo/iterations/salt_hex/hash_hex/updated_at`）；**不落明文**，日志、事件、API 响应、错误信息里都不出现密码/哈希。
+- 初始密码处理：首次启动（没有任何密码记录）时把初始密码（`WECHATIP_PASSWORD` 或默认 `admin123456`）哈希后落库；此后修改密码写入新哈希，**不会回退默认密码**，重启/升级不丢（在 `./data/wechatip.db`）。
+- 会话：登录成功生成 256 位随机 token（`secrets.token_urlsafe(32)`）写入 Cookie **`wechatip_session`**：`HttpOnly`、`SameSite=Lax`、`Path=/`、`Max-Age=604800`（默认 7 天，`WECHATIP_SESSION_TTL` 秒可调，300–7776000）；**HTTP 内网部署不强制 `Secure`**（否则 http 下无法登录），检测到 HTTPS（直连或 `X-Forwarded-Proto: https`）时自动加 `Secure`。服务端 `auth_sessions` 表只保存 token 的 **SHA-256 哈希**、用户名、创建/过期时间；过期会话自动清理。
+- 登出/改密：登出删除当前 token 记录并清除 Cookie；改密码保留当前会话的 token、删除其它所有会话记录（其它浏览器/设备立即 401）；重放旧 token 无效。
+- 保护范围：除 `/api/health`（Docker 健康检查，无鉴权 200）、`/api/auth/*`（`me`/`login`/`logout`/`password`）以及登录页所需的静态前端资源外，**所有 `/api/*` 都要求登录**，未登录返回 `401 {"detail":"未登录或登录已过期，请重新登录"}`（含 `/api/version`、`/docs` 等）；`/api/auth/password` 与 `/api/auth/logout` 在路由内校验会话。任意页面路径返回的都是同一个 SPA，由前端守卫在未登录时显示登录页（保留地址 hash，登录后回到原来想访问的页面；通知链接 `/?login=1` 在登录后自动打开企业微信扫码弹窗）。
+- 防爆破：`/api/auth/login` 按**客户端 IP**（优先 `X-Forwarded-For` 首项）与**账号**分别计数；连续失败默认 **5 次**后锁定 **300 秒**（`WECHATIP_AUTH_MAX_FAILS` / `WECHATIP_AUTH_LOCK_SECONDS` 可调），锁定期间即使密码正确也返回 `429 {"detail":"登录失败次数过多，请在 N 分钟后重试"}` 并带 `Retry-After` 头；登录成功清零。计数保存在进程内存（重启清零）；失败/成功/登出/改密都会记入事件日志（不含密码/token）。
+- 登录接口：`POST /api/auth/login {"username","password"}` → 成功 `200 {"ok":true,"username","expires_at"}` + `Set-Cookie`（token 只在 Cookie 里，不在响应体）；失败 `401 用户名或密码错误` / `429`；`GET /api/auth/me` → `{"authenticated","username","expires_at"}`（未登录也返回 200）；`POST /api/auth/logout` → 清除会话与 Cookie；`POST /api/auth/password {"current_password","new_password","confirm_password?"}` → `200 {"ok":true,"message","revoked_sessions"}` 或 `400` 中文原因（当前密码不正确 / 新密码长度至少 8 位 / 两次输入的新密码不一致 / 新密码不能与当前密码相同）。
+- 前端：登录页与现有设计语言一致（暗色默认/亮色切换、品牌标识、用户名/密码、显示密码、错误提示、加载态、回车提交、移动端自适应）；侧边栏底部显示当前用户名与「退出」；设置页「账号与安全」展示只读用户名、退出当前登录、修改密码表单（客户端同步校验，后端再校验）；任意 API 返回 401 时自动回到登录页并提示「登录已过期，请重新登录」。
 
 ---
 
@@ -131,7 +162,7 @@ FastAPI（uvicorn，端口 8723）
 - **当前版本号**：单一来源是 `pyproject.toml` 的 `version`（读取安装后的包元数据），可用环境变量 `WECHATIP_VERSION` 覆盖（Docker 构建时由 CI 通过 `--build-arg APP_VERSION=...` 注入）。前端侧边栏底部、「设置 → 关于与版本」都会显示当前版本。
 - **后端接口**：`GET /api/version`（支持 `?force=1` 强制刷新）默认请求 `https://api.github.com/repos/NikoYomi/wechat-ip/releases/latest`（`Accept: application/vnd.github+json`，`User-Agent: wechatip/<当前版本>`），返回：
   ```json
-  {"current":"0.1.2","latest":"0.2.0","has_update":true,"release_url":"https://github.com/NikoYomi/wechat-ip/releases/tag/v0.2.0","published_at":"...","release_notes":"...","checked_at":1798295507,"error":""}
+  {"current":"0.1.3","latest":"0.2.0","has_update":true,"release_url":"https://github.com/NikoYomi/wechat-ip/releases/tag/v0.2.0","published_at":"...","release_notes":"...","checked_at":1798295507,"error":""}
   ```
   - 成功缓存 **5 分钟**，失败缓存 **1 分钟**；`force=1` 绕过缓存；
   - 语义化版本比较（忽略 `v` 前缀与 `-rc1`/`+build` 后缀，按 `x.y.z` 数字段逐位比较）；
@@ -200,7 +231,8 @@ docker compose logs -f wechatip
 
 首次使用流程：
 
-1. 打开页面 → 点击「扫码登录」→ 用企业微信 App 扫码并在手机上确认（若提示短信验证，在弹窗里输入短信验证码）。
+0. 打开页面 → 先用默认账号 **`admin` / `admin123456`** 登录（可在 `docker-compose.yml` 用 `WECHATIP_USERNAME` / `WECHATIP_PASSWORD` 改用户名与初始密码）；随后到「设置 → 账号与安全」修改默认密码。
+1. 登录后在总览页 → 点击「扫码登录」→ 用企业微信 App 扫码并在手机上确认（若提示短信验证，在弹窗里输入短信验证码）。
 2. 进入「应用管理」，把自建应用的管理页地址（如 `https://work.weixin.qq.com/wework_admin/frame#apps/modApiApp/1000002`）或应用 ID（`1000002`）粘贴到输入框 → 「添加应用」。**可一次输入多个**（用逗号/中文逗号/分号/顿号/空格/换行分隔，如 `1000002, 1000003、1000004`），系统逐项规范化并全部添加：重复的自动跳过、无效项逐条提示原因；结果面板会列出已添加/已跳过/无效项。
 3. 回到「总览」：当前公网 IP、来源一致性、上次/下次检测、登录会话心跳一目了然；IP 变化时会在下一次检测自动更新所有已启用应用的可信 IP。也可以点「立即更新可信 IP」手动触发。
 4. （可选）在「设置 → 企业微信通知」配置通知，之后登录失效会自动把登录二维码推送到企业微信（见[企业微信登录失效通知](#企业微信登录失效通知)）。
@@ -235,6 +267,12 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build  
 | `WECHATIP_TRUSTED_IP_SEPARATOR` | `;` | 写入企业微信文本框时的 IP 分隔符（支持 `\n`） |
 | `WECHATIP_LOGIN_QR_TTL` | `115` | 登录二维码展示有效期（秒） |
 | `WECHATIP_HEADLESS` | `1` | 是否无头运行 Chromium（调试可设 `0`，需有显示器） |
+| `WECHATIP_USERNAME` | `admin` | 网页登录用户名（只能通过环境变量设置，页面只读；字母/数字/`_ . @ -`，1–64 位） |
+| `WECHATIP_PASSWORD` | 空（默认初始密码 `admin123456`） | 初始登录密码（≥ 8 位）；**仅在还没有保存过密码哈希时**用于首次初始化，之后以页面修改的密码为准 |
+| `WECHATIP_SESSION_TTL` | `604800` | 网页登录会话有效期（秒，默认 7 天，300–7776000） |
+| `WECHATIP_AUTH_MAX_FAILS` | `5` | 连续登录失败次数上限（2–50），达到后锁定 |
+| `WECHATIP_AUTH_LOCK_SECONDS` | `300` | 登录锁定时间（秒，10–86400） |
+| `WECHATIP_PBKDF2_ITERATIONS` | `300000` | 密码哈希 PBKDF2-HMAC-SHA256 迭代次数（1000–2000000） |
 | `WECHATIP_PAGE_TIMEOUT` | `45` | 打开管理后台/应用页并等待渲染完成的总预算（秒，3–600）；超时自动重试一次。弱性能 NAS（如 J1900）可适当加大 |
 | `WECHATIP_ACTION_TIMEOUT` | `15` | 单个页面动作等待预算（秒，1–300）：等配置入口、编辑框、保存后弹窗关闭 |
 | `WECHATIP_USER_AGENT` | 桌面版 Chrome UA | 浏览器 User-Agent |
@@ -284,18 +322,18 @@ cd web && npm run build
 ### 测试
 
 ```bash
-# 后端测试（291 项：IP 逻辑、应用 ID 规范化、批量添加、存储、调度器、API、通知、版本检查（含私有仓库 GHCR 回退）、容器路径与 Compose 拆分校验、慢渲染页面等待/重试/诊断，
+# 后端测试（337 项：IP 逻辑、应用 ID 规范化、批量添加、存储、调度器、API、登录鉴权（默认账号/密码哈希/会话 Cookie/限流/改密码/持久化）、通知、版本检查（含私有仓库 GHCR 回退）、容器路径与 Compose 拆分校验、慢渲染页面等待/重试/诊断，
 # 以及针对本地假企业微信后台 / 假企业微信消息 API / 假 GitHub API 的真实 Playwright 端到端测试）
 uv run pytest -v
 
 # 若本机没有 Playwright 自带浏览器，可用系统 Chrome 跑浏览器测试（未设该变量且未安装浏览器时，浏览器测试会自动跳过）：
 WECHATIP_BROWSER_EXECUTABLE="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" uv run pytest -v
 
-# 界面冒烟测试 + 截图（启动本地演示服务，用真实浏览器走完批量添加应用（混合分隔符/重复/无效）/更新 IP/扫码弹窗/验证码/过期刷新/移动端/
+# 界面冒烟测试 + 截图（启动本地演示服务，用真实浏览器走完登录页（错误提示/亮暗主题/回车提交）/改密码/退出/登录后回到原页面/401 自动回登录页/批量添加应用/更新 IP/扫码弹窗/验证码/过期刷新/移动端/
 # 通知配置与测试发送/过期告警自动推送/发现新版本提示（忽略、本次不再提醒、关于页检查更新）等全流程）
 uv run python 测试/scripts/ui_smoke.py
 
-# 前端测试（24 项：格式化函数、批量输入预览、更新提示的忽略/稍后提醒偏好）
+# 前端测试（30 项：格式化函数、批量输入预览、登录/改密码表单校验、更新提示的忽略/稍后提醒偏好）
 cd web && npm test
 
 # 类型检查
@@ -305,7 +343,7 @@ cd web && npx tsc --noEmit
 测试与演示相关文件全部在 `测试/` 目录：
 
 - `测试/backend/`：pytest 测试、内存替身（`fakes.py`）、本地假企业微信后台（`mock_wecom.py`，可 `python3 测试/backend/mock_wecom.py 8899` 单独启动）、本地假企业微信消息 API（`mock_wecom_api.py`，gettoken / message/send / media/upload，可注入 errcode 故障）、本地假 GitHub Releases API（`mock_github_server.py`）、本地假 GHCR API（`mock_ghcr_server.py`：匿名 token + 镜像标签 + 故障注入）；
-- `测试/web/`：Vitest 测试（格式化函数与批量输入预览、`version.ts` 的忽略/稍后提醒逻辑）；
+- `测试/web/`：Vitest 测试（格式化函数与批量输入预览、登录/改密码表单校验 `authValidation.ts`、`version.ts` 的忽略/稍后提醒逻辑）；
 - `测试/scripts/`：本地演示服务（`demo_server.py`）与界面冒烟/截图脚本（`ui_smoke.py`），使用假的企业微信自动化、假 IP 检测器、假企业微信消息 API 与假 GitHub API，**不会访问真实企业微信或外网**；
 - `测试/screenshots/`：界面截图（见下方「界面截图」）。
 
@@ -320,7 +358,7 @@ cd web && npx tsc --noEmit
 - **通知设置里的应用 Secret 只写不读**：保存在本地 SQLite（`data/wechatip.db` 的 `kv` 表），任何 API 响应只返回 `has_secret` 布尔值；页面输入框不回显、事件日志不记录；调用企业微信 API 失败时的错误信息不含 Secret / access_token / 含查询串的 URL；`httpx` 的 INFO 访问日志被压到 WARNING，避免 Secret 出现在容器日志。与 `session.json` 一样，`data/` 目录属于敏感数据，备份/分享前请注意。
 - 事件日志与 Python 日志不记录 Cookie/Token；异常消息会截断后再展示。
 - `data/` 与测试临时产物已加入 `.gitignore`，不会被提交。
-- **页面没有登录鉴权**（定位为内网工具）：请只在家庭内网/可信网络访问，**不要直接把 8723 端口映射到公网**。需要远程访问时，请放在带认证的反向代理（如 Nginx + Basic Auth、Authelia）或 VPN 之后。
+- **内置登录鉴权**（v0.1.3 起，替代旧的“无鉴权”状态）：除 `/api/health`、`/api/auth/*` 与登录页静态资源外，所有 `/api/*` 均需登录；密码只存 PBKDF2-HMAC-SHA256 加盐哈希，会话 token 只存 SHA-256 哈希，明文密码/token 不落盘、不进日志/事件/接口响应。但它是为**内网自托管**设计的单账号方案：HTTP 部署下 Cookie 不带 Secure（仅检测到 HTTPS 或 `X-Forwarded-Proto=https` 时加 Secure），**仍不要把 8723 端口直接映射到公网**；外网访问请走 HTTPS 反向代理或 VPN，首次登录后立即修改默认密码。全部环境变量在 `docker-compose.yml` 中有注释。
 - 容器内以 root 运行以便 Chromium 与挂载目录（NAS 上常见 root 属主的 `./data`）正常工作；Chromium 以 `--no-sandbox` 无头模式运行，仅访问企业微信管理后台与你配置的 IP 查询源；通知功能会访问 `qyapi.weixin.qq.com`（可配），版本检查会访问 `api.github.com`（可配/可关闭网络）。
 
 ---
@@ -339,7 +377,8 @@ cd web && npx tsc --noEmit
 7. **保活效果**：企业微信实际会话时长与保活间隔的匹配情况——观察「上次保活」是否持续推进、会话是否长期保持有效；若仍经常过期，可把保活间隔调小（如 120 秒）。
 8. **附加风控**：如果扫码后出现滑块、人脸等无法自动处理的验证，页面会停留在登录中或提示超时，此时请在浏览器中手动完成一次登录（或把 `WECHATIP_HEADLESS=0` 排查）。
 9. **企业微信通知的真实 API**：首次在「设置 → 企业微信通知」填入真实 corpid / AgentId / Secret / 接收人并保存后点「发送测试消息」，确认能收到文本（若报 60020，先在管理后台把 NAS 公网 IP 加入该应用的「企业可信IP」）；触发一次真实登录失效（例如手动让会话过期或重启后换掉会话），确认能收到 textcard + 二维码图片消息，且在手机企业微信里扫码后网页弹窗能复用同一状态输入短信验证码、成功后收到「重新登录成功」通知。本地开发仅用 `mock_wecom_api.py` 等价验证过协议与流程。
-10. **版本检查**：公开仓库/配置 `WECHATIP_GITHUB_TOKEN` 时走 GitHub `releases/latest`；私有仓库匿名 404 时回退 GHCR 标签列表（`ghcr.io/v2/nikoyomi/wechat-ip/tags/list`）。推新版本 tag 并在 NAS 拉新镜像后，旧容器点「设置 → 关于与版本 → 检查更新」应看到「发现新版本」（无 Release 说明）；本地测试用 `mock_github_server.py` + `mock_ghcr_server.py` 覆盖了成功/404/401/限流/超时/缓存/token 缓存与 401 刷新/截断等分支，真实 GHCR/GitHub 端点仍需首次发版后确认。
+10. **登录鉴权**：升级到 0.1.3 后首次打开应显示登录页，用默认 `admin` / `admin123456` 登录；到「设置 → 账号与安全」改密码（另一个浏览器/设备用旧会话应立即 401）；重启容器后新密码仍有效、旧密码失效；登出后需重新登录；如果前面有反向代理请确认 `X-Forwarded-Proto`/`Host` 传递正确（影响 Secure Cookie 与限流 IP）。
+11. **版本检查**：公开仓库/配置 `WECHATIP_GITHUB_TOKEN` 时走 GitHub `releases/latest`；私有仓库匿名 404 时回退 GHCR 标签列表（`ghcr.io/v2/nikoyomi/wechat-ip/tags/list`）。推新版本 tag 并在 NAS 拉新镜像后，旧容器点「设置 → 关于与版本 → 检查更新」应看到「发现新版本」（无 Release 说明）；本地测试用 `mock_github_server.py` + `mock_ghcr_server.py` 覆盖了成功/404/401/限流/超时/缓存/token 缓存与 401 刷新/截断等分支，真实 GHCR/GitHub 端点仍需首次发版后确认。
 
 如果真实页面与选择器不符，日志事件里会出现「未找到「企业可信IP」的配置入口」或「登录页面未找到二维码」等明确提示，选择器集中在 `backend/wechatip/wecom.py` 与 `login.py` 顶部常量，便于更新。
 
@@ -349,6 +388,7 @@ cd web && npx tsc --noEmit
 
 - 单账号：只维护一个企业微信管理员账号的会话。
 - **企业微信通知**：短信验证码仍需回到网页输入（应用消息无法完成网页二次验证，通知会在该状态给出网页链接）；一次失效事件连续推送二维码达上限（默认 5 次）或登录二维码多次生成失败后会暂停自动推送，直到登录成功、重新保存通知设置或重启服务；主动「退出登录」后静默直到下次登录成功；调用企业微信 API 的服务器公网 IP 需在该应用的「企业可信IP」白名单中（否则 errcode 60020）；二维码以图片消息发送（`media/upload` 得到的 media_id 有效期约 3 天，仅用于当次推送）。
+- **登录鉴权（单账号、内网导向）**：只有一个管理员账号，用户名只能改环境变量（改后旧会话仍显示旧用户名直到重新登录，密码不变）；没有 2FA/找回密码流程（忘记密码按上文命令清空 `auth_password`）；会话是绝对过期（默认 7 天，不滑动续期）；登录失败限流计数在内存中，容器重启清零；HTTP 部署 Cookie 不带 Secure（需 HTTPS/反代才加密传输）。
 - **弱性能 NAS 与慢渲染**：企业微信管理后台 SPA 在 Celeron J1900 等设备上首次渲染可能需要十几秒；默认页面预算 45 秒、超时重试一次、单个动作 15 秒（可用 `WECHATIP_PAGE_TIMEOUT`/`WECHATIP_ACTION_TIMEOUT` 调整）。若网络/设备更慢仍超时，失败消息会带 URL/标题/正文摘要，可再加大预算；单应用最坏耗时约为 `2 × (PAGE_TIMEOUT + 单次动作)`，应用多时请耐心等待或错峰手动更新。
 - **批量添加**：一次最多 50 项；只识别以逗号/分号/顿号/空格/换行分隔的纯 ID 或应用管理页地址（URL 本身不能包含这些分隔符）；输入内重复只保留第一次出现并提示，已存在的应用跳过。
 - **版本检查**：公开仓库/配置 token 时依赖 GitHub Releases API（匿名访问有每小时 60 次的限流，命中后显示中文错误并缓存 1 分钟）；私有仓库未配置 token 且 GitHub 404 时回退 GHCR 镜像标签——只能识别严格的 `x.y.z` / `vx.y.z` 标签（`latest`、`sha-*`、`1.2`、`1.2.3-rc1` 等忽略），且没有 Release 说明/发布时间，`release_url` 指向 Releases 页；GHCR 标签列表未分页（当前镜像标签远少于 100 个，超过时需改用 token 模式）；版本比较只按 `x.y.z` 数字段（忽略 `v` 前缀与预发布后缀）；Release 说明超过 6000 字会截断。
@@ -360,6 +400,7 @@ cd web && npx tsc --noEmit
 ## 常见问题
 
 - **页面提示「无法连接到服务」**：确认容器正在运行（`docker compose ps`），或刷新重试；状态栏会保留上次数据并给出提示。
+- **登录相关**：默认账号 `admin`、默认密码 `admin123456`（升级后第一次打开先登录；登录后请改密码）。提示「用户名或密码错误」→ 检查 `WECHATIP_USERNAME` 与密码（注意不是企业微信密码）；提示「登录失败次数过多，请在 N 分钟后重试」→ 触发了登录限流（默认 5 次失败锁 5 分钟），等或重启容器；忘记密码见[登录与访问控制](#登录与访问控制)的重置命令；「登录已过期，请重新登录」→ 会话到期或改密码导致其它会话失效，重新登录即可。注意「退出登录」（网页鉴权）与总览登录会话卡片里的「退出企业微信登录」（清除企业微信托管会话）是两件事。
 - **「登录已失效，请重新扫码」**：点击横幅里的「重新扫码登录」重新扫码即可；重新登录成功后会自动补一次可信 IP 同步。若已启用企业微信通知，直接在企业微信里扫推送来的二维码即可，点消息卡片或 `?login=1` 链接会打开页面并自动弹出登录弹窗（复用同一张二维码/验证码状态）。
 - **应用更新失败「保存后配置弹窗未关闭：…」**：括号里通常是企业微信返回的错误（如超出上限、IP 格式不允许），弹窗出现错误提示时会立即返回；修正后点「立即更新可信 IP」重试。
 - **更新失败提示「应用页面加载超时，未能进入管理后台（已重试 1 次）：URL=…；标题=…；正文=…」**（0.1.1 及以前只等 8 秒，弱性能 NAS 上常误报）：0.1.2 起默认等待 45 秒并自动重试一次；仍失败时看诊断——`URL` 不是 `…/wework_admin/frame#apps/modApiApp/<id>` 说明被重定向/网关拦截，`标题`/`正文` 显示是否停在登录页、错误页或空白加载中。可适当增大 `WECHATIP_PAGE_TIMEOUT`（如 90）与 `WECHATIP_ACTION_TIMEOUT`（如 30）后重启容器。
@@ -393,11 +434,12 @@ WeChatIP/
 │   ├── main.py  api.py  config.py  db.py  session.py
 │   ├── scheduler.py  ip_service.py  app_ids.py
 │   ├── browser.py  wecom.py  login.py
+│   ├── auth.py                         # 网页登录鉴权（密码哈希 / 会话 / 限流）
 │   └── notify.py  version.py          # 企业微信通知 / 版本检查
 ├── web/                       # React + TypeScript + Vite + Tailwind CSS v4 前端
 │   ├── index.html  vite.config.ts  tsconfig.json  package.json
-│   └── src/{main.tsx,App.tsx,styles.css,api.ts,hooks.ts,format.ts,version.ts,icons.tsx,types.ts}
-│       ├── components/{AppShell,LoginModal,Toast,EventRow,UpdateNotice,ui}.tsx
+│   └── src/{main.tsx,App.tsx,styles.css,api.ts,hooks.ts,format.ts,version.ts,authValidation.ts,icons.tsx,types.ts}
+│       ├── components/{AppShell,LoginPage,LoginModal,Toast,EventRow,UpdateNotice,ui}.tsx
 │       └── pages/{Dashboard,AppsPage,EventsPage,SettingsPage}.tsx
 ├── 测试/                      # 测试、假站点/假 API、演示与截图（见“测试”一节）
 ├── docs/superpowers/          # 设计文档与实施计划
@@ -410,10 +452,11 @@ WeChatIP/
 
 | 页面 | 截图 |
 |---|---|
+| 登录页（暗色 / 错误提示 / 亮色 / 会话过期回登录 / 移动端） | `00a-login-dark.png` · `00b-login-error.png` · `00c-login-light.png` · `00e-login-session-expired.png` · `00d-mobile-login.png` |
 | 总览（暗色 / 亮色） | `01-dashboard-dark.png` · `02-dashboard-light.png` |
 | 应用管理（单个 / 批量添加结果） | `03-apps.png` · `03b-apps-batch-add.png` |
 | 事件日志 | `04-events.png` |
-| 设置（基础 / 企业微信通知 + 测试发送 / 关于与版本） | `05-settings.png` · `05b-settings-notify.png` · `05c-settings-about.png` |
+| 设置（基础 / 企业微信通知 + 测试发送 / 关于与版本 / 账号与安全 + 修改密码） | `05-settings.png` · `05b-settings-notify.png` · `05c-settings-about.png` · `05d-settings-password.png` |
 | 扫码登录弹窗（二维码 / 短信验证码 / 错误 / 成功 / 过期） | `07-login-qr.png` · `12-login-captcha.png` · `13-login-captcha-error.png` · `14-login-success.png` · `15-login-expired.png` |
 | 登录失效告警（已启用通知 → 自动推送二维码） | `16-dashboard-session-expired.png` |
 | 发现新版本提示 / 关于页检查更新 | `17-update-banner.png` · `18-settings-about-update.png` |
@@ -443,6 +486,7 @@ WeChatIP/
 - **为什么默认 compose 不带 `build:`**：飞牛 NAS 的 Compose「构建」动作会对含 `build:` 的服务做本地 `docker build`（Playwright/Chromium + 前端构建在 NAS 上极慢）；镜像已由 GitHub Actions 构建推送到 GHCR，本地构建拆到可选叠加文件。
 - **为什么版本检查要回退 GHCR**：仓库可以是 Private 而镜像 package 是 Public；GitHub Release 匿名 404 时，公开的 GHCR tag（CI 自动化推送的 `x.y.z`/`vx.y.z`）足以判断有没有新版本，无需用户配 token。
 - **为什么默认路径不依赖安装位置**：pip 安装进 site-packages 后 `__file__` 不再指向 `/app`；默认静态/数据目录按「源码目录 → `/app/...` → 当前目录」探测，同时 Dockerfile 显式设置 `WECHATIP_STATIC_DIR`/`WECHATIP_DATA_DIR` 双保险。
+- **为什么这样设计登录鉴权**：用户名固定来自环境变量（不提供页面修改，避免被已登录会话悄悄改账号）；密码用 PBKDF2-HMAC-SHA256+随机盐只存哈希（不引入额外依赖、J1900 可接受）；会话 token 随机 256 位、库里只存 SHA-256 哈希；Cookie 用 HttpOnly+SameSite=Lax 且 HTTP 不强制 Secure（否则内网 http 无法登录）；改密码保留当前会话、踢掉其它会话（体验与安全折中）；限流同时按 IP 与账号计数（防单 IP 爆破也防撞库），计数在内存中（单进程足够，重启清零可接受）；初始密码在首次启动时哈希落库，之后环境变量不再生效（避免“删掉 env 又变回默认密码”）。
 - **为什么页面判定不只靠选择器、超时要可配且带诊断**：弱性能 NAS 上 SPA 渲染可能超过 10 秒且选择器可能改版——用「URL 非 loginpage + 轮询关键选择器/正文关键字」尽快继续，预算默认 45 秒并重试一次（重试用 `reload`，因为同 URL 仅改 hash 的 `goto` 不会重新加载页面）；失败时把去掉 query 的 URL/标题/正文摘要写进应用状态，下一轮无需盲猜。
 - **为什么批量添加逐项报告**：一次粘贴多个 ID 时，坏项/重复项不应拖累其它有效项；后端 `POST /api/apps/batch` 返回 `added`/`skipped`/`invalid` 三类明细与中文汇总（前端另有输入预览）。
 

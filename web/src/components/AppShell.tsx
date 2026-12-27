@@ -4,11 +4,14 @@ import {
   IconApps,
   IconDashboard,
   IconList,
+  IconLock,
+  IconLogOut,
   IconMoon,
   IconShieldAlert,
   IconShieldCheck,
   IconSliders,
   IconSun,
+  IconUser,
 } from "../icons";
 import type { SessionStatus } from "../types";
 
@@ -61,6 +64,8 @@ export function AppShell({
   theme,
   onToggleTheme,
   version,
+  username,
+  onLogout,
   children,
 }: {
   tab: TabId;
@@ -69,6 +74,8 @@ export function AppShell({
   theme: "dark" | "light";
   onToggleTheme: () => void;
   version?: string | null;
+  username: string;
+  onLogout: () => void;
   children: ReactNode;
 }) {
   return (
@@ -111,6 +118,25 @@ export function AppShell({
           })}
         </nav>
         <div className="space-y-2 px-3 pb-5">
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface-raised px-3 py-2">
+            <span className="flex min-w-0 items-center gap-2 text-xs text-ink">
+              <IconUser className="h-4 w-4 shrink-0 text-ink-muted" />
+              <span className="truncate font-medium" title={`当前登录用户：${username}`}>
+                {username}
+              </span>
+              <IconLock className="h-3 w-3 shrink-0 text-ink-faint" />
+            </span>
+            <button
+              type="button"
+              onClick={onLogout}
+              aria-label="退出登录"
+              title="退出网页登录"
+              className="focus-ring inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 text-xs font-medium text-ink-muted transition-colors hover:bg-danger/10 hover:text-danger"
+            >
+              <IconLogOut className="h-3.5 w-3.5" />
+              退出
+            </button>
+          </div>
           <SessionChip status={sessionStatus} />
           <button
             type="button"
@@ -133,14 +159,25 @@ export function AppShell({
       {/* 移动端顶栏 */}
       <header className="fixed inset-x-0 top-0 z-40 flex h-14 items-center justify-between border-b border-line bg-surface/90 px-4 backdrop-blur lg:hidden">
         <Logo compact />
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          aria-label={theme === "dark" ? "切换为亮色主题" : "切换为暗色主题"}
-          className="focus-ring inline-flex h-11 w-11 cursor-pointer items-center justify-center rounded-xl text-ink-muted transition-colors hover:bg-ink/5 hover:text-ink"
-        >
-          {theme === "dark" ? <IconSun className="h-5 w-5" /> : <IconMoon className="h-5 w-5" />}
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={onLogout}
+            aria-label="退出登录"
+            title="退出网页登录"
+            className="focus-ring inline-flex h-11 w-11 cursor-pointer items-center justify-center rounded-xl text-ink-muted transition-colors hover:bg-ink/5 hover:text-ink"
+          >
+            <IconLogOut className="h-5 w-5" />
+          </button>
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            aria-label={theme === "dark" ? "切换为亮色主题" : "切换为暗色主题"}
+            className="focus-ring inline-flex h-11 w-11 cursor-pointer items-center justify-center rounded-xl text-ink-muted transition-colors hover:bg-ink/5 hover:text-ink"
+          >
+            {theme === "dark" ? <IconSun className="h-5 w-5" /> : <IconMoon className="h-5 w-5" />}
+          </button>
+        </div>
       </header>
 
       {/* 移动端底部导航 */}

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 
-import { api, errorMessage } from "./api";
+import { api, errorMessage, setUnauthorizedHandler } from "./api";
 import { AppShell, SessionExpiredBanner, type TabId } from "./components/AppShell";
 import { LoginModal } from "./components/LoginModal";
+import { LoginPage } from "./components/LoginPage";
 import { useToast } from "./components/Toast";
 import { UpdateNotice } from "./components/UpdateNotice";
 import { Button, Spinner } from "./components/ui";
@@ -22,9 +23,131 @@ function tabFromHash(): TabId | null {
   return (TABS as string[]).includes(raw) ? (raw as TabId) : null;
 }
 
+function Splash({ error, onRetry }: { error?: string | null; onRetry?: () => void }) {
+  return (
+    <div className="flex min-h-dvh flex-col items-center justify-center gap-4 bg-bg px-6 text-center">
+      <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-accent text-accent-ink">
+        <IconShieldCheck className="h-6 w-6" />
+      </div>
+      {error ? (
+        <div className="space-y-3">
+          <p className="max-w-sm text-sm text-danger">{error}</p>
+          {onRetry ? (
+            <Button variant="secondary" onClick={onRetry}>
+              重试
+            </Button>
+          ) : null}
+        </div>
+      ) : (
+        <div className="flex items-center gap-2 text-sm text-ink-muted">
+          <Spinner />
+          正在连接 WeChatIP 服务…
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface AuthState {
+  loading: boolean;
+  user: string | null;
+  notice: string | null;
+}
+
 export default function App() {
-  const pushToast = useToast();
   const { theme, toggleTheme } = useTheme();
+  const [auth, setAuth] = useState<AuthState>({ loading: true, user: null, notice: null });
+  const mounted = useRef(true);
+
+  const checkAuth = useCallback(async () => {
+    setAuth((prev) => ({ ...prev, loading: true, notice: null }));
+    try {
+      const me = await api.authMe();
+      if (!mounted.current) return;
+      setAuth({
+        loading: false,
+        user: me.authenticated ? me.username : null,
+        notice: null,
+      });
+    } catch (err) {
+      if (!mounted.current) return;
+      setAuth({
+        loading: false,
+        user: null,
+        notice: errorMessage(err) || "无法连接到服务，请检查服务是否正在运行",
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    mounted.current = true;
+    void checkAuth();
+    return () => {
+      mounted.current = false;
+    };
+  }, [checkAuth]);
+
+  // 任意 API 返回 401（登录过期/被踢）→ 自动回到登录页；保留当前 hash，登录后回到原页面
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuth((prev) =>
+        prev.user
+          ? { loading: false, user: null, notice: "登录已过期，请重新登录" }
+          : { ...prev, loading: false },
+      );
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  const handleLoggedIn = useCallback((username: string) => {
+    setAuth({ loading: false, user: username, notice: null });
+  }, []);
+
+  const handleAuthLogout = useCallback(async () => {
+    try {
+      await api.authLogout();
+    } catch {
+      /* 即使请求失败也回到登录页（cookie 可能已失效） */
+    }
+    setAuth({ loading: false, user: null, notice: "已退出登录" });
+  }, []);
+
+  if (auth.loading) {
+    return <Splash />;
+  }
+  if (!auth.user) {
+    return (
+      <LoginPage
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        notice={auth.notice}
+        onLoggedIn={handleLoggedIn}
+      />
+    );
+  }
+  return (
+    <AuthedApp
+      key={auth.user}
+      username={auth.user}
+      theme={theme}
+      onToggleTheme={toggleTheme}
+      onLogoutAuth={() => void handleAuthLogout()}
+    />
+  );
+}
+
+function AuthedApp({
+  username,
+  theme,
+  onToggleTheme,
+  onLogoutAuth,
+}: {
+  username: string;
+  theme: "dark" | "light";
+  onToggleTheme: () => void;
+  onLogoutAuth: () => void;
+}) {
+  const pushToast = useToast();
   const [tab, setTab] = useState<TabId>(() => tabFromHash() ?? "dashboard");
   const [loginOpen, setLoginOpen] = useState(false);
   const autoLoginHandled = useRef(false);
@@ -172,10 +295,11 @@ export default function App() {
     }
   }, [onChanged, pushToast]);
 
-  const handleLogout = useCallback(async () => {
+  // 退出企业微信管理后台会话（清除服务端保存的 WeCom Cookie），与「退出网页登录」是两件事
+  const handleWeComLogout = useCallback(async () => {
     try {
       const res = await api.logout();
-      pushToast("success", res.message || "已退出登录");
+      pushToast("success", res.message || "已退出企业微信登录");
     } catch (err) {
       pushToast("error", errorMessage(err));
     } finally {
@@ -190,26 +314,7 @@ export default function App() {
   }, [reloadEvents]);
 
   if (!status) {
-    return (
-      <div className="flex min-h-dvh flex-col items-center justify-center gap-4 bg-bg px-6 text-center">
-        <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-accent text-accent-ink">
-          <IconShieldCheck className="h-6 w-6" />
-        </div>
-        {statusError ? (
-          <div className="space-y-3">
-            <p className="max-w-sm text-sm text-danger">{statusError}</p>
-            <Button variant="secondary" onClick={() => void refresh()}>
-              重试
-            </Button>
-          </div>
-        ) : (
-          <div className="flex items-center gap-2 text-sm text-ink-muted">
-            <Spinner />
-            正在连接 WeChatIP 服务…
-          </div>
-        )}
-      </div>
-    );
+    return <Splash error={statusError} onRetry={() => void refresh()} />;
   }
 
   const showUpdateNotice = shouldShowUpdateNotice(versionInfo);
@@ -220,8 +325,10 @@ export default function App() {
       onNavigate={navigate}
       sessionStatus={status.session.status}
       theme={theme}
-      onToggleTheme={toggleTheme}
+      onToggleTheme={onToggleTheme}
       version={versionInfo?.current}
+      username={username}
+      onLogout={onLogoutAuth}
     >
       {showUpdateNotice && versionInfo ? (
         <UpdateNotice
@@ -257,7 +364,7 @@ export default function App() {
           onOpenLogin={handleOpenLogin}
           onCheckIp={() => void handleCheckIp()}
           onUpdateIps={() => void handleUpdateIps()}
-          onLogout={handleLogout}
+          onLogout={handleWeComLogout}
           onNavigate={navigate}
         />
       ) : null}
@@ -278,6 +385,8 @@ export default function App() {
           versionInfo={versionInfo}
           versionLoading={versionLoading}
           onCheckVersion={checkVersion}
+          username={username}
+          onLogoutAuth={onLogoutAuth}
         />
       ) : null}
 

@@ -163,6 +163,13 @@ class Settings:
     # 浏览器页面加载等待（秒）：弱性能 NAS（如 J1900）上企业微信 SPA 渲染很慢
     page_timeout: float = 45.0  # 打开页面 + 等待进入后台/应用页就绪的总预算（超时后重试一次）
     action_timeout: float = 15.0  # 单个页面动作（等配置入口/编辑框/保存后弹窗关闭）的等待预算
+    # 网页登录鉴权：用户名只能来自环境变量；密码只存加盐哈希（首次用初始密码初始化，之后可在页面修改）
+    username: str = "admin"  # WECHATIP_USERNAME
+    initial_password: str = "admin123456"  # WECHATIP_PASSWORD（仅在还没有自定义密码时用于首次初始化）
+    session_ttl: int = 7 * 24 * 3600  # 登录会话有效期（秒，默认 7 天）
+    auth_max_fails: int = 5  # 连续失败次数上限，达到后锁定
+    auth_lock_seconds: int = 300  # 锁定时长（秒）
+    pbkdf2_iterations: int = 300_000  # 密码哈希 PBKDF2-HMAC-SHA256 迭代次数
 
     @property
     def db_path(self) -> Path:
@@ -221,6 +228,31 @@ class Settings:
         if not 1.0 <= action_timeout <= 300.0:
             raise ValueError("WECHATIP_ACTION_TIMEOUT 需在 1–300 秒之间")
 
+        username = (env.get("WECHATIP_USERNAME") or "admin").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.@-]{1,64}", username):
+            raise ValueError(
+                "WECHATIP_USERNAME 只能包含字母、数字及 _ . @ -，长度 1–64（默认 admin）"
+            )
+        raw_initial_password = env.get("WECHATIP_PASSWORD")
+        if raw_initial_password is None or raw_initial_password == "":
+            initial_password = "admin123456"
+        else:
+            initial_password = raw_initial_password
+            if not 8 <= len(initial_password) <= 128:
+                raise ValueError("WECHATIP_PASSWORD 长度需在 8–128 位之间")
+        session_ttl = _parse_int(env, "WECHATIP_SESSION_TTL", 7 * 24 * 3600)
+        if not 300 <= session_ttl <= 7_776_000:
+            raise ValueError("WECHATIP_SESSION_TTL 需在 300–7776000 秒之间（5 分钟–90 天）")
+        auth_max_fails = _parse_int(env, "WECHATIP_AUTH_MAX_FAILS", 5)
+        if not 2 <= auth_max_fails <= 50:
+            raise ValueError("WECHATIP_AUTH_MAX_FAILS 需在 2–50 之间")
+        auth_lock_seconds = _parse_int(env, "WECHATIP_AUTH_LOCK_SECONDS", 300)
+        if not 10 <= auth_lock_seconds <= 86400:
+            raise ValueError("WECHATIP_AUTH_LOCK_SECONDS 需在 10–86400 秒之间")
+        pbkdf2_iterations = _parse_int(env, "WECHATIP_PBKDF2_ITERATIONS", 300_000)
+        if not 1000 <= pbkdf2_iterations <= 2_000_000:
+            raise ValueError("WECHATIP_PBKDF2_ITERATIONS 需在 1000–2000000 之间")
+
         return cls(
             data_dir=data_dir,
             host=env.get("WECHATIP_HOST", "0.0.0.0"),
@@ -254,4 +286,10 @@ class Settings:
             ghcr_repository=ghcr_repository,
             page_timeout=page_timeout,
             action_timeout=action_timeout,
+            username=username,
+            initial_password=initial_password,
+            session_ttl=session_ttl,
+            auth_max_fails=auth_max_fails,
+            auth_lock_seconds=auth_lock_seconds,
+            pbkdf2_iterations=pbkdf2_iterations,
         )

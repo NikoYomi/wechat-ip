@@ -270,21 +270,21 @@ def main() -> None:
                 "body": "## 更新内容\n- 新增企业微信通知\n- 新增版本检查\n- 其他问题修复",
             }
         )
-        ghcr_state = MockGhcrState(tags=["latest", "sha-abc1234", "0.1.2"])
+        ghcr_state = MockGhcrState(tags=["latest", "sha-abc1234", "0.1.3"])
     elif update_mode == "ghcr":
         # 私有仓库：匿名 GitHub API 404 → 回退到公开 GHCR 标签（无 Release 说明/发布时间）
         github_state = MockGitHubState(status=404)
-        ghcr_state = MockGhcrState(tags=["latest", "sha-abc1234", "0.1.2", "v0.2.0"])
+        ghcr_state = MockGhcrState(tags=["latest", "sha-abc1234", "0.1.3", "v0.2.0"])
     else:
         github_state = MockGitHubState(
             release={
-                "tag_name": "v0.1.2",
-                "html_url": "https://github.com/NikoYomi/wechat-ip/releases/tag/v0.1.2",
+                "tag_name": "v0.1.3",
+                "html_url": "https://github.com/NikoYomi/wechat-ip/releases/tag/v0.1.3",
                 "published_at": "2026-12-26T10:00:00Z",
                 "body": "当前版本",
             }
         )
-        ghcr_state = MockGhcrState(tags=["latest", "sha-abc1234", "0.1.2"])
+        ghcr_state = MockGhcrState(tags=["latest", "sha-abc1234", "0.1.3"])
     github_server = MockGitHubServer(github_state).start()
     ghcr_server = MockGhcrServer(ghcr_state).start()
 
@@ -299,6 +299,7 @@ def main() -> None:
         wecom_api_origin=api_server.origin,
         update_url=github_server.release_url,
         ghcr_api_origin=ghcr_server.origin,
+        pbkdf2_iterations=50_000,  # 演示/冒烟用较低迭代，登录更快（正式默认 300000）
     )
     seed(settings, session_expired=session_expired, notify_enabled=notify_enabled)
 
