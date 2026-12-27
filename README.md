@@ -72,7 +72,7 @@ docker compose up -d
   - 用户名只能通过环境变量 `WECHATIP_USERNAME` 修改（页面/设置里只读）；
   - 初始密码可在 `docker-compose.yml` 或同目录 `.env` 用 `WECHATIP_PASSWORD` 覆盖（≥ 8 位，仅在首次初始化时生效）；
   - **首次登录后请立刻到「设置 → 账号与安全」修改默认密码**（会退出其它已登录会话）。
-- 网页管理面板只应在内网 / Tailscale / VPN 中访问，**不要直接把 8723 映射到公网**（需要公网回调时见第 4 步的方案 0 / A / B：方案 0 临时直连不推荐，方案 A / B 只对外暴露 `/api/wecom/callback`）。
+- 网页管理面板只应在内网 / Tailscale / VPN 中访问，**不要直接把 8723 映射到公网**（需要公网回调时见第 4 步：推荐用 NPM 面板只放行 `/api/wecom/callback` 这一条路径，另有方案 0 / A / B 可供选择）。
 
 ### 2. 准备企业微信自建应用
 
@@ -118,7 +118,47 @@ docker compose up -d
 
 #### 公网接入（让企业微信回调能访问 `/api/wecom/callback`）
 
-> **重要**：推荐只在公网暴露 `/api/wecom/callback` 这一条路径，**不要**把整个管理面板（8723 端口）暴露到公网。下面按部署条件给出三种公网接入方案：**方案 0** 最省事但会把整站暴露在公网（不推荐，仅用于临时验证）；**方案 A/B** 用反代/隧道只开放回调路径，是推荐做法。NPM / Caddy / Nginx 的作用只是**复用 80/443 做路径限制与（可选）HTTPS**——没有任何方案要求你必须先有域名。
+> **重要**：推荐只在公网暴露 `/api/wecom/callback` 这一条路径，**不要**把整个管理面板（8723 端口）暴露到公网。下面给出公网接入方案：**推荐用 Nginx Proxy Manager（NPM）面板配置**（见紧跟的小节；NPM / Caddy / Nginx 的作用只是**复用 80/443 做路径限制与（可选）HTTPS**，不要求先有域名）；**方案 0** 最省事但会把整站暴露在公网（不推荐，仅用于临时验证）；**方案 A/B** 是手工反代 / 隧道配置，供参考或没有 NPM 时使用。
+
+> **为什么这么做（安全）**：WeChatIP 的管理面板涉及登录凭据与密码管理、网页登录会话、应用配置、企业微信扫码登录会话（Cookie）以及通知 Secret 等敏感功能；如果把整个服务直接暴露到公网，任何人都能访问登录页和全部 API，会显著增加暴力尝试与攻击面。因此公网**只放行 `/api/wecom/callback` 这一条路径**——它本身有企业微信签名校验（SHA1，常量时间比较）+ AES-256-CBC 加解密（receiveid 必须等于 corpid），伪造/篡改的请求会被拒绝（403），且只处理配置接收人的文本消息；管理面板继续只在内网 / Tailscale / VPN 访问，并配合强密码（改掉默认密码）与 HTTPS。这也是推荐用反代（NPM / Nginx / Caddy）做路径限制、而不是像方案 0 那样把 8723 直接映射到公网 80 的原因。
+
+#### 推荐：用 Nginx Proxy Manager（NPM）面板配置
+
+如果已经用 NPM（Nginx Proxy Manager）面板管理反向代理与证书（例如通配证书），推荐直接在面板里配置：不需要手写整段 Nginx 配置，只在 Advanced 里加一条路径白名单规则，就能做到「公网只开放回调路径」。
+
+1. **新建 Proxy Host**：NPM 面板 → **Hosts → Proxy Hosts → Add Proxy Host**。
+2. **Details 标签**：
+   - **Domain Names**：填你的回调域名（占位符 `<你的回调域名>`，例如 `wechatip.example.com`）；
+   - **Scheme**：`http`；
+   - **Forward Hostname / IP**：填 NPM 能访问到的 frp 映射入口或内网地址（例如 `172.17.0.1`——NPM 跑在 Docker 里时访问宿主机的地址，或 `127.0.0.1`；按 NPM 与 frp 的实际部署选择）；
+   - **Forward Port**：填 frp 映射端口（示例 `6016`；若按下方 frp 配置示例则为 `18723`，以实际 `remote_port` 为准）。如果 NPM 与 WeChatIP 在同一台机器上、能直接访问容器映射端口，也可以直填 `8723`；
+   - **Cache Assets**：**不勾选**（回调是动态 GET/POST，不能缓存）；
+   - **Block Common Exploits**：**不要勾选**——NPM 这一项会按 `query_string` 做正则拦截，可能误伤回调请求里的 `msg_signature`、`timestamp`、`nonce`、`encrypt` 等参数；
+   - **Websockets Support**：不需要勾选。
+3. **SSL 标签**：
+   - **SSL Certificate**：选 `*.example.com` 通配证书（或为 `<你的回调域名>` 单独申请的证书，按 NPM 里的实际证书条目选择）；
+   - **Force SSL**：打开；
+   - **HTTP/2 Support**：打开。
+4. **Advanced 标签 → Custom Nginx Configuration** 填入下面这段路径白名单：
+
+   ```nginx
+   if ($uri != /api/wecom/callback) {
+       return 404;
+   }
+   ```
+
+   说明：
+   - 必须用 **`$uri`**（只包含请求路径，不含查询串）。不要写成 `$request_uri`——它会把 `?msg_signature=...&timestamp=...&nonce=...` 一起参与比较，导致真正的回调请求也被判为不等于 `/api/wecom/callback` 而**全部 404**；
+   - 这条规则让除 `/api/wecom/callback` 以外的所有请求（首页 `/`、`/api/health`、`/api/status`、`/api/version`、静态资源等）直接返回 404，根本不会转发到 WeChatIP，管理面板不会暴露到公网。
+5. **保存**：点 Save 后 NPM 会自动生成对应 Nginx 配置并 reload，无需手动改配置文件。
+6. **验证**：
+   - 在 WeChatIP 设置页把「站点地址」填成 `https://<你的回调域名>`（让页面显示的回调地址与后台一致），企业微信后台「接收消息 → 设置 API 接收」的 URL 填 `https://<你的回调域名>/api/wecom/callback`；
+   - 配置正确时，公网回调 URL 的 GET 验证应返回 200 与正确的 echostr 明文（事件日志出现「企业微信回调 URL 验证成功」）；
+   - 同时 `https://<你的回调域名>/`、`/api/health`、`/api/status`、`/api/version` 应该全部是 **404**（在 NPM 层就被挡掉，不会到达 WeChatIP）。
+
+**链路上游**：`企业微信 → NPM 监听 80/443（HTTPS 终止）→ frp 映射入口（NPM 里填的 Forward Hostname/IP + Forward Port，即 frps 的 remote_port / 内网地址，如 6016；NPM 与 WeChatIP 同机时可直接填 8723）→ WeChatIP 容器 8723 → 企业微信 API`。NPM 上没有 frp 映射端口、能直连 WeChatIP 时，把 Forward Hostname/IP 与 Forward Port 改成 WeChatIP 的地址和 `8723` 即可。
+
+**如果域名走了 Cloudflare 代理（橙色云）并用 Cloudflare Origin 证书**：请确认 Cloudflare DNS 里该域名是 **Proxied（橙色云）** 而不是 DNS only（灰色云）——否则对外出示的是 Cloudflare 源站证书，客户端/企业微信不会信任。用 DDNS Go 等工具自动新建的 Cloudflare 记录默认可能是 `proxied=false`（DNS only），需要到 Cloudflare DNS 面板手动打开橙色云代理；或者不走 Cloudflare 代理，改用域名自己的 Let's Encrypt 证书（在 NPM 的 SSL 标签里申请）。走 Cloudflare 代理时也请确保 `/api/wecom/callback` 不被缓存、POST 请求体不被改写。
 
 #### 方案 0：有独立公网 IP 且 80/443 空闲（最简，不推荐）
 
@@ -130,11 +170,11 @@ docker compose up -d
 
 **为什么不推荐**：这样映射后**整台服务（管理面板 + 所有 `/api/*`）都会暴露在公网 80 端口上**，而且 HTTP 是明文（登录密码、Cookie 都未加密传输），面板只有登录鉴权一道防线。它只适合临时打通链路验证回调；验证完请改用下面的方案 A/B。
 
-#### 方案 A：有公网 IP（Nginx / Caddy / NPM 监听 80/443，只反代回调路径，推荐）
+#### 方案 A（手工配置参考）：有公网 IP（Nginx / Caddy 监听 80/443，只反代回调路径）
 
-不管有没有域名，都建议在公网入口放一个反向代理（Nginx、Caddy、Nginx Proxy Manager / NPM、群晖反向代理等），**只反代 `/api/wecom/callback` 这一个精确路径**到 WeChatIP 的 8723 端口，其它路径一律 404——这样面板只留在内网，公网只多出回调这一个端点。是否需要 HTTPS 只取决于你有没有域名：有域名就挂证书用 `https://<your-domain>/api/wecom/callback`（443）；暂时没有域名/证书也可以让反代只监听 80，用 `http://<你的公网IP>/api/wecom/callback`（IP 一般不好签证书，能上域名后建议尽快换 HTTPS）。
+不管有没有域名，都建议在公网入口放一个反向代理（Nginx、Caddy、群晖反向代理等；用 NPM 面板的见上方[推荐：用 Nginx Proxy Manager（NPM）面板配置](#推荐用-nginx-proxy-managernpm面板配置)），**只反代 `/api/wecom/callback` 这一个精确路径**到 WeChatIP 的 8723 端口，其它路径一律 404——这样面板只留在内网，公网只多出回调这一个端点。是否需要 HTTPS 只取决于你有没有域名：有域名就挂证书用 `https://<your-domain>/api/wecom/callback`（443）；暂时没有域名/证书也可以让反代只监听 80，用 `http://<你的公网IP>/api/wecom/callback`（IP 一般不好签证书，能上域名后建议尽快换 HTTPS）。
 
-有域名 + HTTPS（推荐）的 Nginx 配置：
+有域名 + HTTPS 的手工 Nginx 配置参考：
 
 ```nginx
 server {
@@ -192,7 +232,7 @@ Caddy 等价配置（有域名时自动申请 HTTPS 证书；没有域名时把�
 }
 ```
 
-- NPM（Nginx Proxy Manager）/ 群晖反向代理同理：它们只是监听 80/443 的入口，作用是**把 `/api/wecom/callback` 转发到 8723、其它路径返回 404**，以及有域名时顺便挂证书。用 NPM 时注意默认的 `/` 规则不要指向 WeChatIP（否则面板会暴露）；只保留回调路径的自定义 location（Advanced → Custom Locations）或直接使用上面的 Nginx/Caddy 配置。
+- 用 NPM（Nginx Proxy Manager）面板配置的反代见上方[推荐：用 Nginx Proxy Manager（NPM）面板配置](#推荐用-nginx-proxy-managernpm面板配置)；群晖反向代理同理：它们只是监听 80/443 的入口，作用是**把 `/api/wecom/callback` 转发到 8723、其它路径返回 404**，以及有域名时顺便挂证书。注意默认的 `/` 规则不要指向 WeChatIP（否则面板会暴露），只保留回调路径的规则/自定义 location。
 - 管理面板继续只在内网 / Tailscale / VPN 访问（例如 `http://<内网地址>:8723`）。
 - 反向代理不要把 POST body 缓存或改写；`/api/wecom/callback` 的查询串（`msg_signature`/`timestamp`/`nonce`）与请求体必须原样转发。
 - 在 WeChatIP 设置页把「站点地址」填成 `https://<your-domain>`（无域名时填 `http://<你的公网IP>`），页面显示的回调地址就会正好是后台要填的 URL。
@@ -721,6 +761,7 @@ cd web && npx tsc --noEmit
 - **添加应用时提示无法识别**：请粘贴应用管理页完整地址（含 `#apps/modApiApp/<数字>`）或纯数字应用 ID。
 - **「发送测试消息」失败**：常见原因——`40013/40001`（corpid 或 Secret 填错）、`60020`（服务器公网 IP 不在该应用的「企业可信IP」白名单里，请先在管理后台手动加上 NAS 的公网 IP）、`81013`（接收人无效，检查 touser 成员账号或直接用 `@all`）、`40056`（AgentId 填错）。错误信息（含 errcode）会显示在按钮下方并记入事件日志。
 - **收不到登录失效通知**：确认通知已启用且配置完整（设置页右上角状态应为「已启用」）、没有点过「退出登录」（退出后静默到下次登录成功，或重新保存通知设置）、看「事件日志」里是否有「检测到登录失效，已通过企业微信推送登录二维码」或发送失败原因；推送上限（默认 5 次）用完后需重新登录/保存设置/重启。
+- **用 NPM 反代后回调也是 404 / 或面板没有返回 404**：检查 NPM 的 **Advanced → Custom Nginx Configuration** 是否写的是 `if ($uri != /api/wecom/callback) { return 404; }`——写成 `$request_uri` 会把查询串一起比较，导致真正的回调请求也全部 404；**Block Common Exploits** 必须关闭（该项按 query_string 正则拦截，可能误伤 `msg_signature` 等回调参数），**Cache Assets** 也不要开。如果回调正常但首页/API 也能从公网打开，说明白名单规则没生效（确认填在正确的 Proxy Host 的 Advanced 标签并已 Save）；如果用了 Cloudflare 代理 + Origin 证书，确认 DNS 记录是 Proxied（橙色云）或改用 Let's Encrypt 证书。
 - **企业微信后台保存回调 URL 失败 / 提示回调验证失败**：先确认后台填的 URL 符合企业微信限制——可以填 IP 或域名，但只能是 `http://<公网IP或域名>/api/wecom/callback`（80 端口）或 `https://<域名>/api/wecom/callback`（443 端口），**不支持 `:8723` 等自定义端口**；反向代理 / 端口映射需把该路径原样转发到容器 8723（保留查询串与请求体）；确认 WeChatIP 设置页已保存了与后台**完全一致**的 Token 与 EncodingAESKey，且「企业ID（corpid）」正确（receiveid 必须等于 corpid）；看「事件日志」里的原因——「签名校验失败」多为 Token/时间戳/随机数/密文不一致（检查 Token 是否填错或后台保存时 WeChatIP 里还没保存新 Token），「解密失败」多为 EncodingAESKey 不一致（注意必须 43 位，不要带 `=`），「ReceiveID 不匹配」为企业ID 不一致，「未配置回调」为 Token/EncodingAESKey/corpid 还没配齐。回调解密用的 AES-256 为纯标准库实现，已用官方示例向量验证，若仍失败可核对后台是否选了**安全模式**。
 - **在企业微信里回复验证码没反应 / 收到提示但登录没完成**：先看设置页状态是否为「回调已配置」，且企业微信后台消息加解密方式为「安全模式」；确认发送者成员账号在通知「接收人」列表里（或接收人填 `@all`）；确认当前确实处于「需要短信验证码」阶段（网页登录弹窗正在显示验证码面板，或刚收到过「已扫码，如提示需要短信验证码…」那条提醒）——其它时候只会回复「当前无需输入短信验证码。」或「未识别到验证码…」，不会触发登录；回复格式支持 `123456` / `123456?` / `123456？` / 含 4–8 位连续数字的文本（多个数字优先 6 位）；若事件日志出现「企业微信回调回复消息发送失败」多为 60020（服务器公网 IP 不在该应用「企业可信IP」里）；若是「验证码不正确或已过期」则说明提交到了页面但被企业微信拒绝，按提示重新扫码或输入新验证码。
 - **版本提示一直出现 / 想恢复提醒**：横幅上点「忽略此版本」会永久忽略该版本号（新版本仍会提示）；「本次不再提醒」只在当前浏览器标签页会话内生效。清除浏览器站点数据可重置。
