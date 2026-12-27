@@ -1038,7 +1038,10 @@ class TestIpUpdateNotify:
             assert "✅ 已更新：" in msg
             assert "影视插件（1000002）" in msg and "消息助手（2000003）" in msg
             assert "❌ 失败" not in msg
-            assert any("已推送公网 IP 变更通知" in m for m in event_messages(env.db))
+            await eventually(
+                lambda: any("已推送公网 IP 变更通知" in m for m in event_messages(env.db)),
+                message="IP 变更通知事件",
+            )
 
             # 再次检测：IP 没变化 → 不发
             res2 = await env.app.state.scheduler.run_ip_check()

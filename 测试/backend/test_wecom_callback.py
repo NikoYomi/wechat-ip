@@ -1144,8 +1144,11 @@ class TestCallbackCommands:
             env.automation.keepalive_ok = False
             await send_text(env, "登录", "2010", from_user="zhangsan")
             assert env.automation.keepalive_calls == 1
-            assert env.login.calls.count("start") == 1
-
+            # 二维码生成、推送与事件写入都在通知协调器后台任务里异步完成（发送完成后才写事件），
+            # 全部用 eventually 等待，避免 CI 慢时在写入前就断言。
+            await eventually(
+                lambda: env.login.calls.count("start") == 1, message="生成登录二维码"
+            )
             await eventually(
                 lambda: messages_to(state, "zhangsan", "image"), message="二维码图片消息"
             )
@@ -1157,7 +1160,10 @@ class TestCallbackCommands:
             assert any(REPLY_LOGIN_QR_SENDING in t for t in texts)
             # 定向发送：只发给发消息的用户，而不是接收人列表里的其它成员
             assert messages_to(state, "alice") == []
-            assert any("检测到登录失效" in m for m in event_messages(env.db))
+            await eventually(
+                lambda: any("检测到登录失效" in m for m in event_messages(env.db)),
+                message="检测到登录失效事件",
+            )
 
     async def test_login_command_reuses_existing_qr_without_regenerating(self, tmp_path, mock_api):
         state, origin = mock_api
