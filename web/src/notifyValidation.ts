@@ -38,8 +38,42 @@ export function validateCallbackInputs(
   return null;
 }
 
-/** 回调地址 = 站点地址（留空回退当前访问地址）+ /api/wecom/callback。 */
-export function buildCallbackUrl(baseUrl: string, currentOrigin = ""): string {
-  const base = baseUrl.trim().replace(/\/+$/, "") || currentOrigin.trim().replace(/\/+$/, "");
-  return `${base}/api/wecom/callback`;
+export interface CallbackServerInfo {
+  port?: number | null;
+  callback_port?: number | null;
+}
+
+/**
+ * 回调地址 = 站点地址（留空回退当前访问地址）+ /api/wecom/callback。
+ *
+ * 启用回调专用端口（WECHATIP_CALLBACK_PORT）后：
+ * - 经公网反代（https 或非主端口）访问时沿用当前访问地址（反代/隧道直指回调端口）；
+ * - 内网直连主端口访问时改用回调专用端口，避免显示主端口上会 404 的地址。
+ */
+export function buildCallbackUrl(
+  baseUrl: string,
+  currentOrigin = "",
+  server: CallbackServerInfo = {},
+): string {
+  const base = baseUrl.trim().replace(/\/+$/, "");
+  if (base) return `${base}/api/wecom/callback`;
+  const origin = currentOrigin.trim().replace(/\/+$/, "");
+  if (!origin) return "/api/wecom/callback";
+  const callbackPort = server.callback_port;
+  if (callbackPort) {
+    try {
+      const url = new URL(origin);
+      const defaultPort =
+        url.protocol === "https:" ? "443" : url.protocol === "http:" ? "80" : "";
+      const currentPort = url.port || defaultPort;
+      const mainPort = server.port ? String(server.port) : "";
+      if (mainPort && currentPort === mainPort) {
+        url.port = String(callbackPort);
+        return `${url.origin}/api/wecom/callback`;
+      }
+    } catch {
+      // 非法 origin 时按原样拼接
+    }
+  }
+  return `${origin}/api/wecom/callback`;
 }

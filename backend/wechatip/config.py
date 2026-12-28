@@ -132,6 +132,8 @@ class Settings:
     data_dir: Path = field(default_factory=default_data_dir)
     host: str = "0.0.0.0"
     port: int = 8723
+    # 企业微信回调专用端口（None=未启用，主端口继续处理 /api/wecom/callback）
+    callback_port: int | None = None
     ip_check_interval: int = 180
     keepalive_interval: int = 300
     trusted_ip_limit: int = 3
@@ -208,6 +210,22 @@ class Settings:
         ip_check_interval = _parse_int(env, "WECHATIP_IP_CHECK_INTERVAL", 180)
         keepalive_interval = _parse_int(env, "WECHATIP_KEEPALIVE_INTERVAL", 300)
         login_qr_ttl = _parse_int(env, "WECHATIP_LOGIN_QR_TTL", 115)
+        port = _parse_int(env, "WECHATIP_PORT", 8723)
+        if not 1 <= port <= 65535:
+            raise ValueError(f"WECHATIP_PORT 需在 1–65535 之间，当前值：{port}")
+        raw_callback_port = env.get("WECHATIP_CALLBACK_PORT")
+        callback_port: int | None = None
+        if raw_callback_port is not None and str(raw_callback_port).strip() != "":
+            callback_port = _parse_int(env, "WECHATIP_CALLBACK_PORT", 0)
+            if not 1 <= callback_port <= 65535:
+                raise ValueError(
+                    f"WECHATIP_CALLBACK_PORT 需在 1–65535 之间，当前值：{callback_port}"
+                )
+            if callback_port == port:
+                raise ValueError(
+                    f"WECHATIP_CALLBACK_PORT（{callback_port}）不能与主端口 "
+                    f"WECHATIP_PORT（{port}）相同，请换一个端口"
+                )
         if ip_check_interval < 30:
             raise ValueError("WECHATIP_IP_CHECK_INTERVAL 不能小于 30 秒")
         if keepalive_interval < 30:
@@ -282,7 +300,8 @@ class Settings:
         return cls(
             data_dir=data_dir,
             host=env.get("WECHATIP_HOST", "0.0.0.0"),
-            port=_parse_int(env, "WECHATIP_PORT", 8723),
+            port=port,
+            callback_port=callback_port,
             ip_check_interval=ip_check_interval,
             keepalive_interval=keepalive_interval,
             trusted_ip_limit=trusted_ip_limit,

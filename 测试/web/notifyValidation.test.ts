@@ -81,4 +81,37 @@ describe("buildCallbackUrl", () => {
       "http://127.0.0.1:8723/api/wecom/callback",
     );
   });
+
+  it("keeps current origin when callback port is disabled", () => {
+    expect(
+      buildCallbackUrl("", "http://192.168.1.10:8723", { port: 8723, callback_port: null }),
+    ).toBe("http://192.168.1.10:8723/api/wecom/callback");
+  });
+
+  it("switches to the dedicated callback port when accessed directly on the main port", () => {
+    expect(
+      buildCallbackUrl("", "http://192.168.1.10:8723", { port: 8723, callback_port: 8724 }),
+    ).toBe("http://192.168.1.10:8724/api/wecom/callback");
+    expect(
+      buildCallbackUrl("", "http://nas.local:9000/", { port: 9000, callback_port: 8724 }),
+    ).toBe("http://nas.local:8724/api/wecom/callback");
+  });
+
+  it("keeps public reverse-proxy origin when callback port is enabled", () => {
+    expect(
+      buildCallbackUrl("", "https://wechatip.example.test", { port: 8723, callback_port: 8724 }),
+    ).toBe("https://wechatip.example.test/api/wecom/callback");
+    expect(
+      buildCallbackUrl("", "http://203.0.113.5", { port: 8723, callback_port: 8724 }),
+    ).toBe("http://203.0.113.5/api/wecom/callback");
+  });
+
+  it("prefers configured base url even when callback port is enabled", () => {
+    expect(
+      buildCallbackUrl("https://cb.example.test/", "http://192.168.1.10:8723", {
+        port: 8723,
+        callback_port: 8724,
+      }),
+    ).toBe("https://cb.example.test/api/wecom/callback");
+  });
 });

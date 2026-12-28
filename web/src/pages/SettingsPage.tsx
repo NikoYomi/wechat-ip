@@ -402,7 +402,7 @@ export function SettingsPage({
   };
 
   const notifyBadge = notifyStatusMeta(notify);
-  const callbackUrl = buildCallbackUrl("", window.location.origin);
+  const callbackUrl = buildCallbackUrl("", window.location.origin, settings.server);
 
   const handleCopyCallbackUrl = async () => {
     const markCopied = () => {

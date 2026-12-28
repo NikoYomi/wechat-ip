@@ -2,6 +2,17 @@
 
 > 当前版本以 `pyproject.toml` 的 `version` 为唯一来源；发布说明见 [GitHub Releases](https://github.com/NikoYomi/wechat-ip/releases)。
 
+## v0.1.14 更新说明
+
+- **新增独立回调专用端口 `WECHATIP_CALLBACK_PORT`（可选，默认空=关闭）**：设置后在同一进程/事件循环内额外启动一个独立 HTTP 监听（uvicorn Server，由主应用 lifespan 统一启动并在退出时优雅关停，不重复启动调度器 / 通知等后台任务）；该端口**只服务 `GET/POST /api/wecom/callback`**（复用现有签名验证 / 加解密 / 去重 / 快速 200 / 后台命令处理逻辑），其它任何路径（`/`、`/api/*`、静态资源、登录页、文档页等）一律 404，不提供 Web UI / API。
+- **主端口策略**：开启专用端口后，主端口（`WECHATIP_PORT`，默认 8723）的 `/api/wecom/callback` 返回 404，只保留 Web 管理界面与 API；未设置 `WECHATIP_CALLBACK_PORT` 时一切行为与旧版本完全一致（向后兼容）。
+- **配置校验**：`WECHATIP_PORT` 与 `WECHATIP_CALLBACK_PORT` 均校验为 1–65535 的整数；回调端口与主端口相同、非法值时启动失败并输出明确中文错误日志（`启动配置错误：…`）；回调端口绑定失败（被占用等）也会记录明确错误日志并中止启动。
+- **设置页回调地址推导**：经公网反代访问时照旧显示 `https://<域名>/api/wecom/callback`；内网直连主端口访问且开启回调专用端口时自动显示 `http://<当前主机>:<回调端口>/api/wecom/callback`，不再显示主端口上会 404 的地址（`/api/settings` 新增 `server: { port, callback_port }` 供前端推导）。
+- **测试**：新增 `测试/backend/test_callback_port.py`（21 项：配置校验、专用端口 GET 验证 / POST 消息与去重、其余路径全部 404、开启后主端口回调 404、关闭时行为不变、回调应用不重复启动后台任务、优雅关停释放端口、端口占用报错）与前端 `buildCallbackUrl` 回调端口推导用例；全量后端 `pytest`、前端 `npm test` / `npm run build` 通过。
+- 版本号升至 0.1.14（`pyproject.toml` / `uv.lock` / `version.py` 默认值 / README / 测试与演示脚本同步更新）；README / 公网回调接入 / 企业微信通知与回调 / 开发与测试 / CHANGELOG 同步，docker-compose.yml 增加可选端口注释示例。
+
+---
+
 ## v0.1.13 更新说明
 
 - **企微回调命令回复只显示应用名称**：发送「IP」「查看IP」「更新IP」等命令时，回复里凡是列出应用的地方——「查看IP」的应用列表、「更新IP」的 `✅ 已更新` / `✅ 已是最新` / `❌ 失败` 项与配置指引——不再附带应用编号（ID），只显示应用名称（由 `callback.app_reply_label` 统一生成）；名称为空的应用回退显示 `未命名应用（<应用ID>）`，多个未命名应用仍可区分。登录相关回复不列出应用，未改动。

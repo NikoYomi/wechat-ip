@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, StrictBool, StrictInt, StrictStr
 
 from .app_ids import (
@@ -124,6 +124,11 @@ class EventCleanupSettingsBody(BaseModel):
 def _settings_payload(app) -> dict:
     """调度器设置 + 通知设置（通知部分绝不包含 Secret 明文）。"""
     payload = app.state.scheduler.effective_settings()
+    settings = app.state.settings
+    payload["server"] = {
+        "port": settings.port,
+        "callback_port": settings.callback_port,
+    }
     notify = getattr(app.state, "notify", None)
     if notify is not None:
         payload["notify"] = notify.public_settings()
@@ -498,21 +503,39 @@ async def patch_settings(request: Request, body: SettingsPatchBody) -> dict:
 
 
 # ---------- 企业微信回调（公开接口，由回调签名/加解密校验身份） ----------
-@router.get("/wecom/callback", include_in_schema=False)
-async def wecom_callback_verify(request: Request):
+async def handle_wecom_callback_verify(request: Request):
     callback = getattr(request.app.state, "wecom_callback", None)
     if callback is None:
         return PlainTextResponse("forbidden", status_code=403)
     return await callback.handle_verify(request.query_params)
 
 
-@router.post("/wecom/callback", include_in_schema=False)
-async def wecom_callback_receive(request: Request):
+async def handle_wecom_callback_receive(request: Request):
     callback = getattr(request.app.state, "wecom_callback", None)
     if callback is None:
         return PlainTextResponse("forbidden", status_code=403)
     body = await request.body()
     return await callback.handle_message(request.query_params, body)
+
+
+def _callback_served_on_main(request: Request) -> bool:
+    """未启用回调专用端口时主端口继续处理回调；启用后主端口回调返回 404。"""
+    settings = getattr(request.app.state, "settings", None)
+    return not getattr(settings, "callback_port", None)
+
+
+@router.get("/wecom/callback", include_in_schema=False)
+async def wecom_callback_verify(request: Request):
+    if not _callback_served_on_main(request):
+        return JSONResponse({"detail": "接口不存在"}, status_code=404)
+    return await handle_wecom_callback_verify(request)
+
+
+@router.post("/wecom/callback", include_in_schema=False)
+async def wecom_callback_receive(request: Request):
+    if not _callback_served_on_main(request):
+        return JSONResponse({"detail": "接口不存在"}, status_code=404)
+    return await handle_wecom_callback_receive(request)
 
 
 @router.post("/settings/notify/test")

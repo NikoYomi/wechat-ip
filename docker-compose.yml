@@ -7,12 +7,16 @@ services:
     restart: unless-stopped
     ports:
       - "8723:8723"
+      # 可选：启用企微回调专用端口时取消注释并设置 WECHATIP_CALLBACK_PORT（见 README）
+      # - "8724:8724"
     volumes:
       - ./data:/app/data
     environment:
       TZ: Asia/Shanghai
       # 网页登录初始用户名（仅首次初始化生效，之后在页面「设置 → 账号与安全」修改）
       WECHATIP_USERNAME: ${WECHATIP_USERNAME:-admin}
+      # 可选：启企微回调专用端口（只服务 /api/wecom/callback；不设则行为与旧版一致）
+      # WECHATIP_CALLBACK_PORT: "8724"
       # 可选：企业微信回调凭据默认值（推荐直接在页面「设置 → 企业微信通知」填写）
       WECHATIP_NOTIFY_CALLBACK_TOKEN: ${WECHATIP_NOTIFY_CALLBACK_TOKEN:-}
       WECHATIP_NOTIFY_CALLBACK_AES_KEY: ${WECHATIP_NOTIFY_CALLBACK_AES_KEY:-}

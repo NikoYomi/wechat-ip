@@ -58,11 +58,17 @@ export interface NotifySettingsInfo {
   pushes: number;
 }
 
+export interface ServerSettingsInfo {
+  port: number;
+  callback_port: number | null;
+}
+
 export interface SettingsInfo {
   ip_check_interval: number;
   keepalive_interval: number;
   auto_update: boolean;
   trusted_ip_limit: number;
+  server: ServerSettingsInfo;
   notify: NotifySettingsInfo;
 }
 

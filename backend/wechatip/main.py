@@ -17,6 +17,7 @@ from .app_names import AppNameService
 from .auth import COOKIE_NAME, AuthService
 from .browser import BrowserManager
 from .callback import WeComCallbackService
+from .callback_app import create_callback_app, start_callback_server
 from .config import Settings
 from .db import Database
 from .ip_service import IpDetector
@@ -48,6 +49,7 @@ def create_app(
     """
     settings = settings or Settings.from_env()
     should_start = settings.scheduler_enabled if start_scheduler is None else start_scheduler
+    callback_app = create_callback_app() if settings.callback_port else None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -136,9 +138,13 @@ def create_app(
         app.state.scheduler = scheduler
         app.state.notify = notify
         app.state.wecom_callback = wecom_callback
+        app.state.callback_app = callback_app
         app.state.app_names = app_names
         app.state.version_checker = checker
         app.state.started_at = time.time()
+        if callback_app is not None:
+            # 回调专用端口只复用回调服务，不重复启动调度器/通知等后台任务
+            callback_app.state.wecom_callback = wecom_callback
 
         if should_start:
             scheduler.start()
@@ -147,9 +153,15 @@ def create_app(
         await notify.startup()
         # 启动后回填名称为空的应用（未登录/已失效时只记录原因，不开浏览器）
         app_names.schedule(None, source="startup")
+        callback_runtime = None
         try:
+            if callback_app is not None:
+                callback_runtime = await start_callback_server(callback_app, settings)
             yield
         finally:
+            if callback_runtime is not None:
+                with contextlib.suppress(Exception):
+                    await callback_runtime.shutdown()
             with contextlib.suppress(Exception):
                 await wecom_callback.shutdown()
             with contextlib.suppress(Exception):
@@ -172,6 +184,7 @@ def create_app(
         openapi_url="/api/openapi.json",
         redoc_url=None,
     )
+    app.state.settings = settings
     app.include_router(api_router)
 
     def _is_public_path(path: str) -> bool:
@@ -283,7 +296,9 @@ def create_app(
     return app
 
 
-app = create_app()
+# 作为模块导入（如 `uvicorn wechatip.main:app`）时提供应用对象；以脚本
+# `python -m wechatip.main` 运行时由 main() 自行解析配置并输出清晰的启动错误日志。
+app: FastAPI | None = None if __name__ == "__main__" else create_app()
 
 
 def main() -> None:
@@ -297,7 +312,20 @@ def main() -> None:
     # 这类日志必须压到 WARNING 以上，避免 Secret 出现在容器日志里。
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
-    settings = Settings.from_env()
+    try:
+        settings = Settings.from_env()
+    except ValueError as exc:
+        logger.error("启动配置错误：%s", exc)
+        raise SystemExit(2) from None
+    app = create_app(settings)
+    if settings.callback_port:
+        logger.info(
+            "启动端口：主端口 %s（Web 界面/API），回调专用端口 %s（只服务 /api/wecom/callback）",
+            settings.port,
+            settings.callback_port,
+        )
+    else:
+        logger.info("启动端口：主端口 %s（未启用回调专用端口）", settings.port)
     uvicorn.run(app, host=settings.host, port=settings.port, log_level="info")
 
 
