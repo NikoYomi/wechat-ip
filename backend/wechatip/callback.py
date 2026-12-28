@@ -213,6 +213,15 @@ def normalize_command_text(content: str) -> str:
     return text.replace("登陆", "登录")
 
 
+def app_reply_label(app_id: str, name: str | None = None) -> str:
+    """命令回复里的应用显示名：只显示应用名称；名称为空时回退「未命名应用（<ID>）」。"""
+    text = str(name or "").strip()
+    if text:
+        return text
+    app_id_text = str(app_id or "").strip()
+    return f"未命名应用（{app_id_text}）" if app_id_text else "未命名应用"
+
+
 def classify_command(content: str) -> str | None:
     """识别文本命令：返回 "login" / "update_ip" / "ip" / None（未知文本）。"""
     norm = normalize_command_text(content)
@@ -669,8 +678,8 @@ class WeComCallbackService:
         for item in results:
             app_id = str(item.get("app_id") or "")
             app = self.db.get_app(app_id) if app_id else None
-            name = (app.name or "").strip() if app is not None else ""
-            label = f"{name}（{app_id}）" if name else app_id
+            name = app.name if app is not None else None
+            label = app_reply_label(app_id, name)
             if item.get("ok"):
                 if item.get("changed"):
                     updated.append(label)
@@ -738,7 +747,7 @@ class WeComCallbackService:
             f"📦 已启用应用：{len(enabled)} 个（✅ 正常 {ok_n} / ❌ 失败 {fail_n} / ⏳ 待更新 {pending_n}）"
         )
         for app in enabled[:10]:
-            label = f"{app.name}（{app.app_id}）" if app.name else app.app_id
+            label = app_reply_label(app.app_id, app.name)
             icon = "✅" if app.last_status == "success" else ("❌" if app.last_status == "failed" else "⏳")
             lines.append(f"  {icon} {label}")
         if len(enabled) > 10:

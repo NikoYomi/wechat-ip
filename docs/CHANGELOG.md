@@ -2,6 +2,15 @@
 
 > 当前版本以 `pyproject.toml` 的 `version` 为唯一来源；发布说明见 [GitHub Releases](https://github.com/NikoYomi/wechat-ip/releases)。
 
+## v0.1.13 更新说明
+
+- **企微回调命令回复只显示应用名称**：发送「IP」「查看IP」「更新IP」等命令时，回复里凡是列出应用的地方——「查看IP」的应用列表、「更新IP」的 `✅ 已更新` / `✅ 已是最新` / `❌ 失败` 项与配置指引——不再附带应用编号（ID），只显示应用名称（由 `callback.app_reply_label` 统一生成）；名称为空的应用回退显示 `未命名应用（<应用ID>）`，多个未命名应用仍可区分。登录相关回复不列出应用，未改动。
+- **主动推送保持不变**：「IP 变化并更新成功通知」与「需要手动配置的失败提醒」仍带应用名称+ID，本次只改命令回复。
+- 测试：更新回调回复格式断言并新增未命名应用回退用例（「查看IP」与「更新IP」各一条），验证回复不含应用 ID 且未命名应用可区分；全量后端 `pytest` 通过。
+- 版本号升至 0.1.13（`pyproject.toml` / `uv.lock` / `version.py` 默认值 / README / 测试与演示脚本同步更新）；README / 企业微信通知与回调 / 版本检查与更新 / CHANGELOG 同步。
+
+---
+
 ## v0.1.12 更新说明
 
 - **需要手动配置的失败提醒（企业微信通知）**：应用因未配置「接收消息 → 设置 API 接收」导致保存可信 IP 失败时，除页面与事件提示外，额外通过企业微信通知给接收人推送一条文本消息——说明失败应用的名称+ID、原因，并提示在企业微信管理后台该应用「接收消息 → 设置 API 接收」填写 URL / Token / EncodingAESKey，配好后在网页点「立即更新可信 IP」或直接在企业微信里发送「更新IP」。复用现有通知配置与开关：通知未启用/配置不完整或关闭「开启更新IP通知」时不发；同一应用同一类别只提醒一次（标记存 kv `notify_user_config_notified`），该应用更新成功或失败原因变化（原因消失）后重置；发送失败只记事件、先记标记避免每轮刷屏。失败原因做成可判断的类别：`UpdateResult.category`，新增 `FAILURE_NEED_RECEIVE_CONFIG = "need_receive_config"`、`USER_CONFIG_FAILURE_CATEGORIES`、`is_user_config_failure()` 与 `classify_update_failure()`（按失败消息归类「接收消息 / 设置 API 接收」等），便于以后扩展其它「需要用户手动配置」类别。

@@ -1259,8 +1259,10 @@ class TestCallbackCommands:
             assert "✅ 已更新到最新，无需操作" in text
             assert "📦 已启用应用：2 个" in text
             assert "✅ 正常 1" in text and "❌ 失败 1" in text
-            assert "影视插件（1000002）" in text
-            assert "2000003" in text
+            # 命令回复只显示应用名称；未命名应用回退「未命名应用（ID）」以区分
+            assert "影视插件" in text
+            assert "1000002" not in text
+            assert "未命名应用（2000003）" in text
             assert env.automation.keepalive_calls == 0
             assert env.login.calls == []
 
@@ -1287,6 +1289,18 @@ class TestCallbackCommands:
             await send_text(env, "我的IP", "3003")
             assert texts_to(state, "zhangsan") == [REPLY_IP_EMPTY]
             assert "还没有检测到公网 IP" in REPLY_IP_EMPTY
+
+    async def test_ip_command_unnamed_apps_are_distinguishable(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            env.db.set_kv("last_ip", "203.0.113.5")
+            env.db.set_kv("last_synced_ip", "203.0.113.5")
+            env.db.add_app("1000002")
+            env.db.add_app("2000003")
+            await send_text(env, "查看IP", "3005")
+            text = texts_to(state, "zhangsan")[0]
+            assert "未命名应用（1000002）" in text
+            assert "未命名应用（2000003）" in text
 
     @pytest.mark.parametrize("content", ["IP", "当前IP", "查IP", "IP地址", "查看IP地址"])
     async def test_ip_command_keyword_variants(self, tmp_path, mock_api, content):
@@ -1324,7 +1338,8 @@ class TestCallbackCommands:
             assert len(texts) == 1
             text = texts[0]
             assert "🌐 公网 IP 已变化：198.51.100.7 → 203.0.113.5" in text
-            assert "✅ 已更新：股票复盘（1000002）、消息助手（2000003）" in text
+            assert "✅ 已更新：股票复盘、消息助手" in text
+            assert "1000002" not in text and "2000003" not in text
             assert "❌" not in text
             messages = event_messages(env.db)
             assert any("「更新IP」命令完成" in m for m in messages)
@@ -1368,8 +1383,9 @@ class TestCallbackCommands:
 
             text = texts_to(state, "zhangsan")[0]
             assert "🌐 当前公网 IP：203.0.113.5（与上次一致）" in text
-            assert "✅ 已更新：股票复盘（1000002）" in text
-            assert "✅ 已是最新：消息助手（2000003）" in text
+            assert "✅ 已更新：股票复盘" in text
+            assert "✅ 已是最新：消息助手" in text
+            assert "1000002" not in text and "2000003" not in text
 
     async def test_update_command_partial_failure_lists_reason_and_config_hint(
         self, tmp_path, mock_api
@@ -1386,12 +1402,23 @@ class TestCallbackCommands:
             await send_text(env, "立即更新", "3104")
 
             text = texts_to(state, "zhangsan")[0]
-            assert "✅ 已更新：股票复盘（1000002）" in text
-            assert "❌ 失败：消息助手（2000003）：" in text
+            assert "✅ 已更新：股票复盘" in text
+            assert "❌ 失败：消息助手：" in text
+            assert "1000002" not in text and "2000003" not in text
             assert "接收消息 → 设置 API 接收" in text
-            assert "🛠 请在管理后台为 消息助手（2000003） 的「接收消息 → 设置 API 接收」" in text
+            assert "🛠 请在管理后台为 消息助手 的「接收消息 → 设置 API 接收」" in text
             assert "URL / Token / EncodingAESKey" in text
             assert "配好后再发送「更新IP」" in text
+
+    async def test_update_command_unnamed_apps_fall_back_to_distinguishable_labels(
+        self, tmp_path, mock_api
+    ):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            await self._seed_apps(env, ("1000002", ""), ("2000003", ""))
+            await send_text(env, "更新IP", "3105")
+            text = texts_to(state, "zhangsan")[0]
+            assert "✅ 已更新：未命名应用（1000002）、未命名应用（2000003）" in text
 
     async def test_update_command_busy_replies_wait_and_does_not_update(self, tmp_path, mock_api):
         state, origin = mock_api

@@ -11,7 +11,7 @@
 
 > 替代 MoviePilot 插件 DynamicWeChat：不再需要反复人工扫码，所有静态资源本地化，单容器部署，GitHub Actions 自动构建 GHCR 镜像。
 
-当前版本：**v0.1.12**（单一来源 `pyproject.toml`；更新记录见 [docs/CHANGELOG.md](docs/CHANGELOG.md) 与 [Releases](https://github.com/NikoYomi/wechat-ip/releases)）。
+当前版本：**v0.1.13**（单一来源 `pyproject.toml`；更新记录见 [docs/CHANGELOG.md](docs/CHANGELOG.md) 与 [Releases](https://github.com/NikoYomi/wechat-ip/releases)）。
 
 <p align="center">
   <img src="web/public/logo.svg" alt="WeChatIP Logo" width="92" height="92" />
@@ -39,7 +39,7 @@
 - **应用名称自动获取**：添加时、服务启动后、扫码登录成功后自动回填名称（应用清单接口 → 列表页 XHR → 详情页多策略）；失败显示简短中文原因，可手动「编辑名称」（手动命名永不被自动覆盖）。
 - **弱性能设备适配**：页面就绪判定结合 URL + 选择器/正文轮询，等待默认 45 秒（`WECHATIP_PAGE_TIMEOUT`）且超时自动重试一次；失败附带脱敏诊断（URL/标题/正文前 80 字）；J1900 等慢设备可加大预算。
 - **企业微信登录失效通知**：配置 corpid / AgentId / Secret / 接收人后，检测到未登录或 Cookie 失效会自动生成登录二维码并推送到企业微信（图片 + 文字卡片，带 `?login=1` 链接），二维码过期自动重发（默认最多 5 次、最小间隔 30 秒）。
-- **企业微信回调与命令交互**：配置回调 Token / EncodingAESKey 后，可直接给应用发「登录」（检查 Cookie，失效则定向推送二维码）、「查看IP」（当前 IP、同步状态、应用列表）、「更新IP」（立即检测公网 IP 并更新所有启用应用的可信 IP，回复当前 IP、已更新/已是最新的应用与失败原因；IP 没变化也会逐应用检查并回复）、`#验证码`（如 `#123456`，必须带 `#`）提交短信验证码，其它文本回复引导。
+- **企业微信回调与命令交互**：配置回调 Token / EncodingAESKey 后，可直接给应用发「登录」（检查 Cookie，失效则定向推送二维码）、「查看IP」（当前 IP、同步状态、应用列表）、「更新IP」（立即检测公网 IP 并更新所有启用应用的可信 IP，回复当前 IP、已更新/已是最新的应用与失败原因；IP 没变化也会逐应用检查并回复；命令回复只显示应用名称，未命名应用显示「未命名应用（ID）」）、`#验证码`（如 `#123456`，必须带 `#`）提交短信验证码，其它文本回复引导。
 - **IP 变化并更新成功通知**：检测到 IP 变化且至少一个应用更新成功时推送一次通知（旧 IP → 新 IP、时间、成功/失败应用及原因），同一新 IP 只通知一次；设置项「开启更新IP通知」默认开启。
 - **需要手动配置的失败提醒**：应用因未配置「接收消息 → 设置 API 接收」等原因保存可信 IP 失败时（可判断的失败类别 `need_receive_config`），除页面/事件提示外还会通过企业微信通知接收人一次（应用名称+ID、原因、配置步骤与「立即更新可信 IP」/「更新IP」指引）；同一应用同一类别只提醒一次，成功后重置，通知未启用/未配置或关闭「开启更新IP通知」时不发。
 - **事件日志与清理**：记录登录、IP 检测、更新、通知、系统设置等事件（保留最近 500 条）；支持手动清理（全部 / 已完成，二次确认）与自动清理（默认关闭 / 每 7 天 / 已完成）。
@@ -96,7 +96,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 - 访问地址：**`http://<服务器或 NAS 地址>:8723`**（宿主端口可改 `ports` 左侧；容器内始终 8723）。
 - 数据持久化：`./data:/app/data`（SQLite `wechatip.db` 与会话 `session.json`，升级/重启不丢）；健康检查 `GET /api/health`。
-- 镜像：默认 `ghcr.io/nikoyomi/wechat-ip:latest`；国内访问慢可把 `image:` 改成镜像源（如 `ghcr.nju.edu.cn/nikoyomi/wechat-ip:latest`），或固定版本（如 `...:0.1.12`）。
+- 镜像：默认 `ghcr.io/nikoyomi/wechat-ip:latest`；国内访问慢可把 `image:` 改成镜像源（如 `ghcr.nju.edu.cn/nikoyomi/wechat-ip:latest`），或固定版本（如 `...:0.1.13`）。
 - **首次登录**：默认用户名 **`admin`**、默认密码 **`admin123456`**。`WECHATIP_USERNAME` 只作为初始用户名（首次初始化写入数据库，之后在「设置 → 账号与安全」修改）；`WECHATIP_PASSWORD` 可覆盖初始密码（≥ 8 位，仅首次初始化生效）。**登录后请立刻修改默认密码。**
 - **扫码登录**：总览页 →「扫码登录」→ 用企业微信 App 扫码并确认（若提示短信验证码，在弹窗里输入）。
 - **添加应用**：进入「应用管理」，粘贴应用管理页地址（如 `https://work.weixin.qq.com/wework_admin/frame#/apps/modApiApp/1000002`）或纯应用 ID（`1000002`）→「添加应用」；支持一次输入多个（最多 50 个）。添加前请先在管理后台把运行机器的出口公网 IP 加入该应用的「企业可信IP」，否则发通知/回复会报 `60020`。
@@ -109,7 +109,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 docker compose pull && docker compose up -d
 
 # 固定/回滚到某个版本：改 docker-compose.yml 的 image 行后启动
-#   image: ghcr.io/nikoyomi/wechat-ip:0.1.12
+#   image: ghcr.io/nikoyomi/wechat-ip:0.1.13
 docker compose up -d
 ```
 
@@ -129,7 +129,7 @@ docker compose up -d
 - 企业微信对回调 URL 的硬性限制：**只支持 `http://` 的 80 端口或 `https://` 的 443 端口**（可填 IP 或域名，不支持 `http://<IP>:8723` 这类自定义端口）。
 - 企业微信后台：自建应用 →「接收消息」→「设置 API 接收」：URL 填 `https://<your-domain>/api/wecom/callback`（或 `http://<公网IP>/api/wecom/callback`），Token 自设 1–64 位字母数字，EncodingAESKey 点随机生成（43 位），消息加解密方式选**安全模式**。
 - WeChatIP：在「设置 → 企业微信通知 → 修改配置 → 短信验证码回调（可选）」填**同样的** Token 与 EncodingAESKey 并保存（页面会显示按当前访问地址推导的回调地址并可一键复制）；也可用环境变量 `WECHATIP_NOTIFY_CALLBACK_TOKEN` / `WECHATIP_NOTIFY_CALLBACK_AES_KEY` 提供默认值（页面保存值优先）。保存后状态显示「回调已配置」，再回企业微信后台点保存完成 GET 验证。
-- 使用：在企业微信里给应用发文本消息（只处理接收人列表成员的文本消息）——「**登录**」检查 Cookie / 失效则推送二维码；「**查看IP**」查看当前 IP、同步状态与应用列表；「**更新IP**」（同义写法：更新 / 更新可信IP / 立即更新 / 刷新IP / 更新ip 等，忽略大小写、空格与标点）立即检测公网 IP 并更新所有启用应用的可信 IP，结果回复给发消息的人；等待短信验证码时回复 `#123456`（必须带 `#`，兼容全角 `＃`、`# 123456`、`#123456?`）；其它文本回复引导。
+- 使用：在企业微信里给应用发文本消息（只处理接收人列表成员的文本消息）——「**登录**」检查 Cookie / 失效则推送二维码；「**查看IP**」查看当前 IP、同步状态与应用列表；「**更新IP**」（同义写法：更新 / 更新可信IP / 立即更新 / 刷新IP / 更新ip 等，忽略大小写、空格与标点）立即检测公网 IP 并更新所有启用应用的可信 IP，结果回复给发消息的人（命令回复只显示应用名称，不带应用编号；未命名应用回退「未命名应用（ID）」）；等待短信验证码时回复 `#123456`（必须带 `#`，兼容全角 `＃`、`# 123456`、`#123456?`）；其它文本回复引导。
 
 > **安全提醒**：管理面板（8723）只应在内网 / Tailscale / VPN 访问，**不要把 8723 暴露到公网**。公网入口只放行 `/api/wecom/callback` 这一条路径（Nginx 里用 `if ($uri != /api/wecom/callback) { return 404; }`，不要用 `$request_uri`）。NPM 面板配置、方案 0/A/B、frp 与 Cloudflare Tunnel 详见 [docs/公网回调接入.md](docs/公网回调接入.md)；通知触发规则、命令表、接口细节与限制见 [docs/企业微信通知与回调.md](docs/企业微信通知与回调.md)。
 
