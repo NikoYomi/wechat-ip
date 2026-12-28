@@ -498,8 +498,8 @@ class TestUpdateAppRobustness:
         state = mock_wecom.MockWecomState(
             app_ips={"1000005": []},
             save_delay_ms=3000,
-            hint_text="请完成安全验证",
-            hint_class="verify_tip",
+            hint_text="请稍候，正在处理",
+            hint_class="notice_tip",
         )
         async with make_env(tmp_path, state, confirm_timeout=0.8, action_timeout=0.5) as env:
             await do_login(env)
@@ -512,13 +512,118 @@ class TestUpdateAppRobustness:
             assert "弹窗=打开" in msg
             assert "编辑框[textarea.js_ipConfig_textarea]=disabled" in msg
             assert "写入校验=一致" in msg and "期望" in msg and "实际" in msg
-            assert "确定按钮=" in msg
+            assert "确定按钮=可见/文字=确定/class=js_ipConfig_confirmBtn" in msg
+            assert "点击命中=" in msg
+            assert "探测=" in msg
+            assert "安全验证=无" in msg
+            assert "原生对话框=无" in msg
             assert "弹窗文字=" in msg and "配置企业可信IP" in msg
             assert "弹窗文案=" in msg and "确定" in msg
-            assert "页面提示=请完成安全验证" in msg
-            assert "网络=未捕获到 XHR" in msg
+            assert "页面提示=请稍候，正在处理" in msg
+            assert "网络=POST 127.0.0.1:" in msg and "[fetch]→无响应" in msg
+            assert "DOM=" in msg and "ipConfig" in msg
+            assert "frames=" in msg and "新窗口=无" in msg and "iframe=0" in msg
             assert "URL=" in msg
             assert elapsed < 2.5, f"应按 confirm_timeout 预算结束，实际 {elapsed:.2f}s"
+
+    async def test_no_request_after_confirm_reports_full_diagnostics(self, tmp_path):
+        """点击确定后完全没发请求（0.1.9 线上场景）：超时诊断含探测动作、点击命中、DOM、安全验证、frames 等。"""
+        state = mock_wecom.MockWecomState(app_ips={"1000005": []}, confirm_mode="no_request")
+        async with make_env(tmp_path, state, confirm_timeout=2.0, action_timeout=0.5) as env:
+            await do_login(env)
+            result = await env.automation.update_app("1000005", ["192.0.2.99"])
+            msg = result.message
+            assert result.ok is False
+            assert "保存后配置弹窗未关闭" in msg
+            assert "网络=未捕获到任何请求" in msg
+            assert "点击命中=a.js_ipConfig_confirmBtn「确定」(命中确定按钮)" in msg
+            assert "确定按钮=可见/文字=确定/class=js_ipConfig_confirmBtn" in msg
+            assert "探测=" in msg and "再次点击确定" in msg and "按 Enter" in msg
+            assert "键盘编辑(编辑框不可编辑，跳过)" in msg
+            assert "安全验证=无" in msg
+            assert "原生对话框=无" in msg
+            assert "DOM=" in msg and "ipConfig" in msg and "toast" in msg
+            assert "frames=" in msg and "/wework_admin/frame" in msg
+            assert "新窗口=无" in msg
+            assert "iframe=0" in msg
+            assert state.save_attempts == []
+
+    async def test_retry_click_triggers_save(self, tmp_path):
+        """首次点击确定没发请求：探测阶段再次点击确定后触发保存并成功。"""
+        state = mock_wecom.MockWecomState(app_ips={"1000005": []}, confirm_mode="retry_click")
+        async with make_env(tmp_path, state, confirm_timeout=3.0, action_timeout=0.5) as env:
+            await do_login(env)
+            result = await env.automation.update_app("1000005", ["192.0.2.99"])
+            assert result.ok is True, result.message
+            assert state.app_ips["1000005"] == ["192.0.2.99"]
+            assert len(state.save_attempts) == 1
+
+    async def test_enter_key_triggers_save(self, tmp_path):
+        """再次点击确定仍无请求时，按 Enter 触发保存并成功。"""
+        state = mock_wecom.MockWecomState(app_ips={"1000005": []}, confirm_mode="enter_only")
+        async with make_env(tmp_path, state, confirm_timeout=3.0, action_timeout=0.5) as env:
+            await do_login(env)
+            result = await env.automation.update_app("1000005", ["192.0.2.99"])
+            assert result.ok is True, result.message
+            assert state.app_ips["1000005"] == ["192.0.2.99"]
+            assert len(state.save_attempts) == 1
+
+    async def test_keyboard_edit_then_click_triggers_save(self, tmp_path):
+        """点击/Enter 都无效时：聚焦编辑框退格重输最后一个字符（触发 input）后再点确定，保存成功。"""
+        state = mock_wecom.MockWecomState(app_ips={"1000005": []}, confirm_mode="keyboard_edit")
+        async with make_env(tmp_path, state, confirm_timeout=4.0, action_timeout=0.8) as env:
+            await do_login(env)
+            result = await env.automation.update_app("1000005", ["192.0.2.99"])
+            assert result.ok is True, result.message
+            assert state.app_ips["1000005"] == ["192.0.2.99"]
+            assert state.save_attempts and state.save_attempts[-1]["text"] == "192.0.2.99"
+
+    async def test_native_confirm_dialog_accepted_and_recorded(self, tmp_path):
+        """点击确定触发原生 confirm()：自动接受不卡住，并记录 dialog 类型/消息到诊断。"""
+        state = mock_wecom.MockWecomState(
+            app_ips={"1000005": []}, confirm_mode="no_request", native_confirm=True
+        )
+        async with make_env(tmp_path, state, confirm_timeout=1.5, action_timeout=0.5) as env:
+            await do_login(env)
+            result = await env.automation.update_app("1000005", ["192.0.2.99"])
+            msg = result.message
+            assert result.ok is False
+            assert "原生对话框=confirm「确认保存可信 IP 修改吗" in msg
+            assert "网络=未捕获到任何请求" in msg
+            assert "探测=" in msg
+
+    async def test_captcha_panel_gives_clear_manual_hint(self, tmp_path):
+        """点击确定后出现验证码面板/验证 iframe：立即给出明确中文提示，不再空等。"""
+        state = mock_wecom.MockWecomState(app_ips={"1000005": []}, show_captcha=True)
+        async with make_env(tmp_path, state, confirm_timeout=5.0, action_timeout=0.5) as env:
+            await do_login(env)
+            started = time.monotonic()
+            result = await env.automation.update_app("1000005", ["192.0.2.99"])
+            elapsed = time.monotonic() - started
+            msg = result.message
+            assert result.ok is False
+            assert "企业微信要求安全验证，请在管理后台手动保存一次该应用的可信 IP" in msg
+            assert "安全验证=检测到" in msg
+            assert "iframe=1(/empty_frame)" in msg
+            # 验证 iframe 加载的 document 请求会被全量请求记录捕获（不再只记 XHR/fetch）
+            assert "网络=" in msg and "/empty_frame[document]" in msg
+            assert elapsed < 2.5, f"检测到安全验证应立即返回，实际 {elapsed:.2f}s"
+            assert state.save_attempts == []
+
+    async def test_covered_confirm_button_hit_test_reports_overlay(self, tmp_path):
+        """确定按钮被透明遮罩盖住：点击被拦截后回退 JS 点击；诊断里 elementFromPoint 命中遮罩。"""
+        state = mock_wecom.MockWecomState(
+            app_ips={"1000005": []}, dialog_mode="covered", confirm_mode="no_request"
+        )
+        async with make_env(tmp_path, state, confirm_timeout=1.5, action_timeout=0.5) as env:
+            await do_login(env)
+            result = await env.automation.update_app("1000005", ["192.0.2.99"])
+            msg = result.message
+            assert result.ok is False
+            assert "点击命中=div.modal_mask(未命中确定按钮)" in msg
+            assert "确定按钮=可见/文字=确定/class=js_ipConfig_confirmBtn" in msg
+            assert "网络=未捕获到任何请求" in msg
+            assert "探测=" in msg and "再次点击确定(JS)" in msg
 
     async def test_network_diag_strips_query_and_never_includes_headers(self):
         from wechatip.wecom import _format_network_diag
@@ -528,15 +633,20 @@ class TestUpdateAppRobustness:
                 {
                     "method": "POST",
                     "url": "https://work.weixin.qq.com/wework_admin/x?token=SECRET&sid=abc",
+                    "resource_type": "fetch",
                     "status": 200,
                     "errcode": 0,
                     "errmsg": "ok",
                 }
-            ]
+            ],
+            ["wss://work.weixin.qq.com/wework_admin/ws?token=SECRET"],
         )
-        assert text == "网络=POST work.weixin.qq.com/wework_admin/x→200,errcode=0,errmsg=ok"
+        assert text == (
+            "网络=POST work.weixin.qq.com/wework_admin/x[fetch]→200,errcode=0,errmsg=ok；"
+            "WS=work.weixin.qq.com/wework_admin/ws"
+        )
         assert "SECRET" not in text and "token=" not in text and "sid=" not in text
-        assert _format_network_diag([]) == "网络=未捕获到 XHR"
+        assert _format_network_diag([]) == "网络=未捕获到任何请求"
 
 
 class TestFetchAppName:

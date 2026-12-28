@@ -72,6 +72,14 @@ class MockWecomState:
         # 点击确定后在页面上显示的提示文字与类名（如 weui_toast / verify_tip）
         hint_text: str = "",
         hint_class: str = "weui_toast",
+        # 点击确定后的触发行为：
+        # "" 正常；no_request 永不发请求；retry_click 第二次点击才发请求；
+        # enter_only 按 Enter 才发请求；keyboard_edit 键盘编辑编辑框后再点确定才发请求
+        confirm_mode: str = "",
+        # 点击确定时弹出原生 JS confirm()
+        native_confirm: bool = False,
+        # 点击确定后出现安全验证面板（.receive_captcha_panel + .confirm_btn + 验证 iframe）
+        show_captcha: bool = False,
     ) -> None:
         self.lock = threading.RLock()
         self.login_mode = login_mode
@@ -102,6 +110,9 @@ class MockWecomState:
         self.save_delay_ms = save_delay_ms
         self.hint_text = hint_text
         self.hint_class = hint_class
+        self.confirm_mode = confirm_mode
+        self.native_confirm = native_confirm
+        self.show_captcha = show_captcha
         # 从「配置」打开弹窗的次数（用于验证关闭后重新打开）
         self.dialog_open_count = 0
         self.requests: list[tuple[str, str]] = []
@@ -308,6 +319,9 @@ class MockWecomServer:
                         secondary_confirm = state.secondary_confirm
                         hint_class = state.hint_class
                         hint_text = state.hint_text
+                        confirm_mode = state.confirm_mode
+                        native_confirm = state.native_confirm
+                        show_captcha = state.show_captcha
                         if state.rotate_cookie_on_frame:
                             state.sessions.pop(sid, None)
                             new_sid = state._new_session()
@@ -320,6 +334,9 @@ class MockWecomServer:
                         .replace("__SECONDARY_CONFIRM__", "true" if secondary_confirm else "false")
                         .replace("__HINT_CLASS__", hint_class)
                         .replace("__HINT_TEXT__", json.dumps(hint_text, ensure_ascii=False))
+                        .replace("__CONFIRM_MODE__", confirm_mode)
+                        .replace("__NATIVE_CONFIRM__", "true" if native_confirm else "false")
+                        .replace("__SHOW_CAPTCHA__", "true" if show_captcha else "false")
                     )
                     return self._html(200, html, headers)
 
@@ -560,6 +577,9 @@ FRAME_PAGE_HTML = """<!doctype html>
     var secondaryConfirm = __SECONDARY_CONFIRM__;
     var hintClass = "__HINT_CLASS__";
     var hintText = __HINT_TEXT__;
+    var confirmMode = "__CONFIRM_MODE__";
+    var nativeConfirm = __NATIVE_CONFIRM__;
+    var showCaptcha = __SHOW_CAPTCHA__;
     function esc(s) {
       return String(s == null ? '' : s)
         .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -645,6 +665,10 @@ FRAME_PAGE_HTML = """<!doctype html>
           // 模拟受控组件拒绝写入：任何输入事件后都把值清空
           ta.addEventListener('input', function () { ta.value = ''; });
         }
+        if (confirmMode === 'keyboard_edit') {
+          // 只有真实键盘输入（input 事件）后才认作可保存
+          ta.addEventListener('input', function () { ta.__kbTouched = true; });
+        }
         link.addEventListener('click', function () {
           fetch('/wework_admin/api/app/trusted_ips?id=' + encodeURIComponent(appId), { credentials: 'include' })
             .then(function (r) { return r.json(); })
@@ -666,6 +690,13 @@ FRAME_PAGE_HTML = """<!doctype html>
                 return;
               }
               dialog.style.display = 'block';
+              if (dialogMode === 'covered' && !document.querySelector('.modal_mask')) {
+                // 模拟透明遮罩盖住弹窗（Playwright 点击会被拦截，命中检测会落到遮罩上）
+                var mask = document.createElement('div');
+                mask.className = 'modal_mask';
+                mask.style.cssText = 'position:fixed;inset:0;z-index:9998;background:rgba(0,0,0,0.01)';
+                document.body.appendChild(mask);
+              }
               if (taEnableDelayMs > 0) {
                 // 可见但暂不可编辑（初始化慢），稍后才允许编辑
                 ta.disabled = true;
@@ -676,35 +707,70 @@ FRAME_PAGE_HTML = """<!doctype html>
         if (cancelBtn) cancelBtn.addEventListener('click', function () {
           dialog.style.display = 'none';
         });
+        function doSave() {
+          fetch('/wework_admin/api/app/trusted_ips', {
+            method: 'POST', credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: appId, text: ta.value })
+          }).then(function (r) { return r.json(); }).then(function (d) {
+            if (d.ok && d.close !== false) {
+              dialog.style.display = 'none';
+            } else if (d.ok === false) {
+              err.textContent = d.message || '保存失败';
+              err.style.display = 'block';
+              ta.disabled = false;
+            } else if (typeof d.errcode !== 'undefined' && d.errcode !== 0) {
+              // 接口报 errcode 但页面不展示错误提示（模拟提示未出现）
+            }
+            // d.ok === undefined 且无 errcode，或 ok 且 close === false：保持弹窗打开 + disabled
+          }).catch(function () {
+            err.textContent = '网络错误';
+            err.style.display = 'block';
+            ta.disabled = false;
+          });
+        }
+        if (confirmBtn) confirmBtn.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter' && confirmMode === 'enter_only') {
+            e.preventDefault();
+            doSave();
+          }
+        });
         if (confirmBtn) confirmBtn.addEventListener('click', function () {
+          if (nativeConfirm && !window.confirm('确认保存可信 IP 修改吗？')) return;
+          if (showCaptcha) {
+            // 模拟点击确定后出现企业微信安全验证（验证码面板 + 验证 iframe），不会发保存请求
+            ta.disabled = true;
+            var panel = document.createElement('div');
+            panel.className = 'receive_captcha_panel';
+            panel.innerHTML =
+              '<div class="panel_title">安全验证：请输入短信验证码</div>' +
+              '<input class="js_captcha_input" />' +
+              '<button class="confirm_btn" type="button">确定</button>';
+            document.body.appendChild(panel);
+            var vf = document.createElement('iframe');
+            vf.src = '/empty_frame';
+            vf.className = 'verify_frame';
+            vf.style.cssText = 'width:120px;height:60px;display:block';
+            document.body.appendChild(vf);
+            return;
+          }
+          if (confirmMode === 'keyboard_edit') {
+            if (!ta.__kbTouched) return;
+            doSave();
+            return;
+          }
           // 点击确定后编辑框先变 disabled（保存/校验/二次确认期间），直到响应回来或报错
           ta.disabled = true;
           if (hintEl && hintText) {
             hintEl.textContent = hintText;
             hintEl.style.display = 'block';
           }
-          function doSave() {
-            fetch('/wework_admin/api/app/trusted_ips', {
-              method: 'POST', credentials: 'include',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ id: appId, text: ta.value })
-            }).then(function (r) { return r.json(); }).then(function (d) {
-              if (d.ok && d.close !== false) {
-                dialog.style.display = 'none';
-              } else if (d.ok === false) {
-                err.textContent = d.message || '保存失败';
-                err.style.display = 'block';
-                ta.disabled = false;
-              } else if (typeof d.errcode !== 'undefined' && d.errcode !== 0) {
-                // 接口报 errcode 但页面不展示错误提示（模拟提示未出现）
-              }
-              // d.ok === undefined 且无 errcode，或 ok 且 close === false：保持弹窗打开 + disabled
-            }).catch(function () {
-              err.textContent = '网络错误';
-              err.style.display = 'block';
-              ta.disabled = false;
-            });
+          if (confirmMode === 'no_request') return;
+          if (confirmMode === 'retry_click' && !window.__retryClicked) {
+            window.__retryClicked = true;
+            return;
           }
+          if (confirmMode === 'enter_only') return;
           if (secondaryConfirm) {
             // 模拟点击确定后出现二次确认/安全验证弹窗（配置弹窗之外的可见 dialog）
             var sec = document.createElement('div');

@@ -11,7 +11,7 @@
 
 > 替代 MoviePilot 插件 DynamicWeChat：不再需要反复人工扫码，所有静态资源本地化，单容器部署，GitHub Actions 自动构建 GHCR 镜像。
 
-当前版本：**v0.1.9**（单一来源 `pyproject.toml`；更新记录见 [docs/CHANGELOG.md](docs/CHANGELOG.md) 与 [Releases](https://github.com/NikoYomi/wechat-ip/releases)）。
+当前版本：**v0.1.10**（单一来源 `pyproject.toml`；更新记录见 [docs/CHANGELOG.md](docs/CHANGELOG.md) 与 [Releases](https://github.com/NikoYomi/wechat-ip/releases)）。
 
 <p align="center">
   <img src="web/public/logo.svg" alt="WeChatIP Logo" width="92" height="92" />
@@ -34,7 +34,7 @@
 - **扫码登录**：弹窗展示企业微信管理后台登录二维码（115 秒倒计时 + 手动刷新），支持短信验证码二次验证；会话 Cookie 保存在服务端 `data/session.json`（权限 `0600`），不出现在页面、事件日志或接口响应里。
 - **Cookie 自动保活**：后台定时（默认每 5 分钟）访问管理后台维持登录，并把响应轮换后的 Cookie 全量落盘；状态区分有效 / 已过期 / 待校验 / 未登录，只在状态变化时记录事件。
 - **公网 IP 检测**：并发查询多个 IP 源（默认 6 个）并交叉验证（多数一致才采信；全部失败保留上次结果并告警）；支持同一源返回多个合法 IPv4（以 `;` 连接展示与写入）。
-- **可信 IP 自动更新**：IP 变化时逐个打开已启用应用 → 读取已有可信 IP → 合并新 IP（去重、保留旧 IP、超上限从最旧淘汰）→ 保存 → 重新打开弹窗回读确认新 IP 已写入。打开弹窗后等待编辑框真正可编辑（不可编辑/弹窗关闭会自动重开重试）；`fill` 失败时依次用键盘输入、JS 赋值并触发 `input` 事件兜底，编辑框与「确定/取消」按钮多选择器兼容（可信 IP 为空的新应用同样适用）；点击「确定」后等待最长 `WECHATIP_CONFIRM_TIMEOUT`（默认 20 秒）并自动点击二次确认/安全验证弹窗里的「确定」；若保存接口已返回成功但弹窗没关，会重新打开弹窗回读确认（已生效即成功）；失败时附带弹窗/编辑框/确定按钮状态、写入是否生效、弹窗文字、页面提示、点击确定后捕获的 XHR host+path/状态/errcode/errmsg 与页面摘要诊断。
+- **可信 IP 自动更新**：IP 变化时逐个打开已启用应用 → 读取已有可信 IP → 合并新 IP（去重、保留旧 IP、超上限从最旧淘汰）→ 保存 → 重新打开弹窗回读确认新 IP 已写入。打开弹窗后等待编辑框真正可编辑（不可编辑/弹窗关闭会自动重开重试）；`fill` 失败时依次用键盘输入、JS 赋值并触发 `input` 事件兜底，编辑框与「确定/取消」按钮多选择器兼容（可信 IP 为空的新应用同样适用）；点击「确定」后等待最长 `WECHATIP_CONFIRM_TIMEOUT`（默认 20 秒）并自动点击二次确认弹窗里的「确定」；若保存接口已返回成功但弹窗没关，会重新打开弹窗回读确认（已生效即成功）；点击后没有任何请求时会依次尝试再次点击确定、按 Enter、键盘编辑编辑框后再点确定；检测到验证码/滑块等安全验证会直接提示「请在管理后台手动保存一次该应用的可信 IP」；失败时附带弹窗/编辑框/确定按钮状态、写入是否生效、弹窗文字、页面提示、点击命中元素、DOM 摘要、全量请求列表（method、host+path、resource_type、状态、errcode/errmsg，不记 headers/Cookie/请求体）、frames/新窗口/iframe、原生对话框与页面摘要诊断。
 - **多应用管理 + 批量添加**：粘贴应用管理页地址或纯应用 ID 均可自动规范化；一次可添加多个（逗号/分号/顿号/空格/换行分隔，最多 50 个），重复跳过、无效项逐条报告；支持启用/停用/删除。
 - **应用名称自动获取**：添加时、服务启动后、扫码登录成功后自动回填名称（应用清单接口 → 列表页 XHR → 详情页多策略）；失败显示简短中文原因，可手动「编辑名称」（手动命名永不被自动覆盖）。
 - **弱性能设备适配**：页面就绪判定结合 URL + 选择器/正文轮询，等待默认 45 秒（`WECHATIP_PAGE_TIMEOUT`）且超时自动重试一次；失败附带脱敏诊断（URL/标题/正文前 80 字）；J1900 等慢设备可加大预算。
@@ -95,7 +95,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 - 访问地址：**`http://<服务器或 NAS 地址>:8723`**（宿主端口可改 `ports` 左侧；容器内始终 8723）。
 - 数据持久化：`./data:/app/data`（SQLite `wechatip.db` 与会话 `session.json`，升级/重启不丢）；健康检查 `GET /api/health`。
-- 镜像：默认 `ghcr.io/nikoyomi/wechat-ip:latest`；国内访问慢可把 `image:` 改成镜像源（如 `ghcr.nju.edu.cn/nikoyomi/wechat-ip:latest`），或固定版本（如 `...:0.1.9`）。
+- 镜像：默认 `ghcr.io/nikoyomi/wechat-ip:latest`；国内访问慢可把 `image:` 改成镜像源（如 `ghcr.nju.edu.cn/nikoyomi/wechat-ip:latest`），或固定版本（如 `...:0.1.10`）。
 - **首次登录**：默认用户名 **`admin`**、默认密码 **`admin123456`**。`WECHATIP_USERNAME` 只作为初始用户名（首次初始化写入数据库，之后在「设置 → 账号与安全」修改）；`WECHATIP_PASSWORD` 可覆盖初始密码（≥ 8 位，仅首次初始化生效）。**登录后请立刻修改默认密码。**
 - **扫码登录**：总览页 →「扫码登录」→ 用企业微信 App 扫码并确认（若提示短信验证码，在弹窗里输入）。
 - **添加应用**：进入「应用管理」，粘贴应用管理页地址（如 `https://work.weixin.qq.com/wework_admin/frame#/apps/modApiApp/1000002`）或纯应用 ID（`1000002`）→「添加应用」；支持一次输入多个（最多 50 个）。添加前请先在管理后台把运行机器的出口公网 IP 加入该应用的「企业可信IP」，否则发通知/回复会报 `60020`。
@@ -108,7 +108,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 docker compose pull && docker compose up -d
 
 # 固定/回滚到某个版本：改 docker-compose.yml 的 image 行后启动
-#   image: ghcr.io/nikoyomi/wechat-ip:0.1.9
+#   image: ghcr.io/nikoyomi/wechat-ip:0.1.10
 docker compose up -d
 ```
 
@@ -196,7 +196,7 @@ docker compose up -d
   `docker compose run --rm --entrypoint python wechatip -c "import sqlite3; c=sqlite3.connect('/app/data/wechatip.db'); c.execute('DELETE FROM auth_password'); c.execute('DELETE FROM auth_sessions'); c.commit()"`，再启动即可用初始密码登录（详见 [登录与访问控制](docs/登录与访问控制.md)）。
 - **「登录已失效，请重新扫码」**：点横幅「重新扫码登录」；已启用通知时直接扫企业微信里推送的二维码即可，登录成功后会自动补一次可信 IP 同步。
 - **应用更新超时（弱性能 NAS / J1900）**：默认页面预算 45 秒并自动重试一次；仍超时看失败消息里的 `URL=/标题=/正文=` 诊断，可把 `WECHATIP_PAGE_TIMEOUT`（如 90）与 `WECHATIP_ACTION_TIMEOUT`（如 30）加到 compose 的 `environment:` 后重启。
-- **应用更新失败「写入可信 IP 失败」/「未找到「确定」按钮」/「保存后配置弹窗未关闭」/「保存接口返回成功但…」**（v0.1.8/0.1.9 起）：失败消息会带简短诊断——`弹窗=打开/未找到或已关闭`、`编辑框[选择器]=可见可编辑/不可见/disabled/readonly`、`确定按钮=可见/不可见/未找到[/disabled]`、`写入校验=一致/不一致(期望N字/实际M字)`、`弹窗文字=…`、`弹窗文案=…`、`页面提示=…`、`网络=POST host/path→状态,errcode=…,errmsg=…`（仅 host+path 去 query，不含 headers/Cookie/请求体）以及 `URL=/标题=/正文=`。`网络` 里出现 errcode/errmsg 即为企业微信保存接口的失败原因；`编辑框=disabled` 且无响应说明弹窗一直卡在保存/验证中；持续失败时把这段诊断反馈给开发者并按[已知限制与待验证](docs/已知限制与待验证.md) 补充选择器。详见 [docs/排障.md](docs/排障.md)。
+- **应用更新失败「写入可信 IP 失败」/「未找到「确定」按钮」/「保存后配置弹窗未关闭」/「企业微信要求安全验证…」/「保存接口返回成功但…」**（v0.1.8–0.1.10）：失败消息会带简短诊断——`弹窗=打开/未找到或已关闭`、`编辑框[选择器]=可见可编辑/不可见/disabled/readonly`、`确定按钮=可见/不可见/未找到[/disabled][/文字=…][/class=…]`、`写入校验=一致/不一致(期望N字/实际M字)`、`网络=POST host/path[resource_type]→状态[,errcode=…][,errmsg=…]`（全量请求，host+path 去 query，不含 headers/Cookie/请求体；无请求时 `网络=未捕获到任何请求`）、`点击命中=元素(命中/未命中确定按钮)`、`探测=…`（无请求时尝试过哪些兜底触发）、`安全验证=…`、`原生对话框=…`、`页面提示=…`、`弹窗文字=…`、`弹窗文案=…`、`DOM=…`、`frames=…`、`新窗口=…`、`iframe=…` 以及 `URL=/标题=/正文=`。若出现「企业微信要求安全验证，请在管理后台手动保存一次该应用的可信 IP」请按提示人工保存一次；持续失败时把这段诊断反馈给开发者并按[已知限制与待验证](docs/已知限制与待验证.md) 补充选择器。详见 [docs/排障.md](docs/排障.md)。
 - **应用名称不对 / 显示「未命名应用」**：按条目上的原因处理（未登录 / 登录失效 → 先扫码登录；超时 → 加大 `WECHATIP_PAGE_TIMEOUT` 后点「重新获取」；页面已改版 → 点「编辑名称」手动填写）。手动命名不会被自动覆盖。
 - **「发送测试消息」失败**：`40013/40001` 检查 corpid/Secret，`60020` 把服务器出口公网 IP 加入该应用的「企业可信IP」，`81013` 检查接收人，`40056` 检查 AgentId。
 - **收不到登录失效通知**：确认通知已启用且配置完整、没有点过「退出登录」（退出后静默到下次登录成功）、看事件日志；推送上限（默认 5 次）用完后需重新登录 / 保存设置 / 重启。

@@ -332,24 +332,37 @@ def _extract_errcode(payload: Any) -> tuple[int | None, str]:
     return None, ""
 
 
-def _format_network_diag(network: list[dict[str, Any]], limit: int = 3) -> str:
-    """把点击「确定」后捕获的 XHR/fetch 响应压成一行诊断（host+path 去 query，不含 headers/body）。"""
-    if not network:
-        return "网络=未捕获到 XHR"
+def _format_network_diag(
+    network: list[dict[str, Any]],
+    websockets: list[str] | None = None,
+    limit: int = 4,
+) -> str:
+    """把点击「确定」后捕获的请求/响应压成诊断（host+path 去 query，不含 headers/cookie/请求体/响应正文）。"""
     items: list[str] = []
     for entry in network[-limit:]:
         host_path = url_diag(str(entry.get("url") or ""))
         method = str(entry.get("method") or "?")
-        status = entry.get("status", "?")
-        extra = ""
+        rtype = str(entry.get("resource_type") or "?")
+        status = entry.get("status")
+        item = f"{method} {host_path}[{rtype}]"
+        if status is None:
+            item += "→无响应"
+        elif isinstance(status, int):
+            item += f"→{status}"
+        else:
+            item += f"→{status}"
         code = entry.get("errcode")
         if code is not None:
-            extra = f",errcode={code}"
+            item += f",errcode={code}"
             errmsg = entry.get("errmsg") or ""
             if errmsg:
-                extra += f",errmsg={errmsg}"
-        items.append(f"{method} {host_path}→{status}{extra}")
-    return "网络=" + scrub_message("；".join(items), 220)
+                item += f",errmsg={errmsg}"
+        items.append(item)
+    parts = ["网络=" + (scrub_message("；".join(items), 240) if items else "未捕获到任何请求")]
+    ws_list = [url_diag(str(ws)) for ws in (websockets or [])]
+    if ws_list:
+        parts.append("WS=" + scrub_message("；".join(ws_list[-2:]), 100))
+    return "；".join(parts)
 
 
 def login_url(origin: str) -> str:
@@ -1360,18 +1373,23 @@ class WeComAutomation:
         if pending:
             await asyncio.wait(pending, timeout=0.5)
 
+    @staticmethod
+    def _status_int(entry: dict[str, Any]) -> int:
+        status = entry.get("status")
+        return status if isinstance(status, int) else 0
+
     def _network_success(self, network: list[dict[str, Any]]) -> bool:
         for entry in network:
             code = entry.get("errcode")
-            status = entry.get("status") or 0
-            if code == 0 and 200 <= int(status) < 300:
+            status = self._status_int(entry)
+            if code == 0 and 200 <= status < 300:
                 return True
         return False
 
     def _network_failure_detail(self, network: list[dict[str, Any]]) -> str:
         for entry in network:
             code = entry.get("errcode")
-            status = entry.get("status") or 0
+            status = self._status_int(entry)
             is_fail = (code is not None and code != 0) or (code is None and status >= 500)
             if not is_fail:
                 continue
@@ -1400,32 +1418,122 @@ class WeComAutomation:
         status, _, sig = result.partition(":")
         return status, sig
 
+    async def _probe_confirm_action(self, page: Any, strategy: int) -> str:
+        """点击确定后没有任何请求时的兜底触发尝试；返回动作描述（供诊断）。"""
+        from playwright.async_api import Error as PlaywrightError
+
+        confirm = await self._resolve_visible(page, CONFIRM_SELECTORS)
+        if strategy == 0:
+            if confirm is None:
+                return "再次点击确定(未找到按钮)"
+            try:
+                state = await confirm.evaluate(
+                    "el => ({disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true'})"
+                )
+            except PlaywrightError:
+                state = {}
+            if state.get("disabled"):
+                return "再次点击确定(按钮 disabled，跳过)"
+            try:
+                await confirm.click(timeout=400)
+                return "再次点击确定"
+            except PlaywrightError:
+                try:
+                    await confirm.evaluate("el => el.click()")
+                    return "再次点击确定(JS)"
+                except PlaywrightError:
+                    return "再次点击确定(点击失败)"
+        if strategy == 1:
+            if confirm is not None:
+                try:
+                    await confirm.press("Enter", timeout=500)
+                    return "按 Enter"
+                except PlaywrightError:
+                    pass
+            try:
+                await page.keyboard.press("Enter")
+                return "按 Enter(页面)"
+            except PlaywrightError:
+                return "按 Enter(失败)"
+        if strategy == 2:
+            ta = await self._resolve_visible(page, TEXTAREA_SELECTORS)
+            if ta is None:
+                return "键盘编辑(未找到编辑框)"
+            try:
+                if not await ta.is_editable():
+                    return "键盘编辑(编辑框不可编辑，跳过)"
+            except PlaywrightError:
+                return "键盘编辑(读取编辑框失败)"
+            text = await self._textarea_value(ta)
+            if not text:
+                return "键盘编辑(编辑框为空，跳过)"
+            try:
+                await ta.click(timeout=400)
+                await ta.evaluate(
+                    "el => { el.focus(); const n = (el.value || '').length;"
+                    " try { el.setSelectionRange(n, n); } catch (e) {} }"
+                )
+                await page.keyboard.press("Backspace")
+                await ta.press_sequentially(text[-1], delay=30, timeout=800)
+                if await self._textarea_value(ta) != text:
+                    # 恢复原值，绝不把被改坏的内容保存出去
+                    await ta.evaluate(_JS_SET_TEXTAREA_VALUE, text)
+                    if await self._textarea_value(ta) != text:
+                        return "键盘编辑(值恢复失败，跳过)"
+                if confirm is None:
+                    confirm = await self._resolve_visible(page, CONFIRM_SELECTORS)
+                if confirm is None:
+                    return "键盘编辑后未找到确定按钮"
+                try:
+                    await confirm.click(timeout=400)
+                    return "键盘编辑后点击确定"
+                except PlaywrightError:
+                    await confirm.evaluate("el => el.click()")
+                    return "键盘编辑后点击确定(JS)"
+            except PlaywrightError:
+                return "键盘编辑(失败)"
+        return ""
+
     async def _wait_dialog_closed_or_error(
         self,
         page: Any,
         *,
         network: list[dict[str, Any]] | None = None,
         network_tasks: list[asyncio.Task[Any]] | None = None,
+        probe: dict[str, Any] | None = None,
     ) -> tuple[str, str]:
         """保存后等待弹窗关闭。
 
         返回 (state, detail)：
         - closed：弹窗消失；
         - error：出现错误提示或服务端返回失败（detail 为原因）；
+        - security：检测到企业微信验证码/滑块等安全验证（detail 为检测描述）；
         - saved_open：服务端返回成功但弹窗仍未关闭（由调用方重新打开回读确认）；
         - timeout：在确认等待预算内没有结果。
-        等待期间若出现二次确认/安全验证弹窗会自动点击其中的「确定/确认」按钮。
+        等待期间若出现二次确认弹窗会自动点击其中的「确定/确认」按钮；点击确定后若
+        迟迟没有任何请求，会依次尝试再次点击确定、按 Enter、键盘编辑编辑框后再点确定。
         """
         if network is None:
             network = []
+        if probe is None:
+            probe = {"actions": []}
+        probe_actions = probe.setdefault("actions", [])
+        started = time.monotonic()
         total = self._confirm_wait_seconds()
-        deadline = time.monotonic() + total
+        deadline = started + total
         grace = min(2.0, max(0.4, total / 4.0))
+        probe_delay = min(1.5, max(0.3, total / 8.0))
+        probe_interval = min(1.2, max(0.3, total / 8.0))
+        next_probe_at = started + probe_delay
+        next_strategy = 0
         saved_at: float | None = None
         secondary_sig = ""
         while True:
             if await self._resolve_visible(page, TEXTAREA_SELECTORS) is None:
                 return "closed", ""
+            security = await self._security_verification_detail(page)
+            if security:
+                return "security", security
             status, sig = await self._probe_secondary_confirm(page, secondary_sig)
             if status == "clicked":
                 secondary_sig = sig
@@ -1447,6 +1555,19 @@ class WeComAutomation:
                 saved_at = time.monotonic()
             if saved_at is not None and time.monotonic() - saved_at >= grace:
                 return "saved_open", ""
+            if (
+                not network
+                and next_strategy < 3
+                and time.monotonic() >= next_probe_at
+                and time.monotonic() < deadline
+            ):
+                action = await self._probe_confirm_action(page, next_strategy)
+                next_strategy += 1
+                if action:
+                    probe_actions.append(action)
+                next_probe_at = time.monotonic() + probe_interval
+                await asyncio.sleep(0.15)
+                continue
             if time.monotonic() >= deadline:
                 return "timeout", ""
             await asyncio.sleep(0.35)
@@ -1544,7 +1665,7 @@ class WeComAutomation:
         return None
 
     async def _confirm_button_state(self, page: Any) -> str:
-        """「确定」按钮状态：可见/不可见/未找到 + 是否 disabled。"""
+        """「确定」按钮状态：可见/不可见/未找到 + 是否 disabled + 文字/class。"""
         from playwright.async_api import Error as PlaywrightError
 
         locator = await self._resolve_visible(page, CONFIRM_SELECTORS)
@@ -1565,7 +1686,9 @@ class WeComAutomation:
                     visible: !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length),
                     disabled: !!el.disabled
                         || el.getAttribute('aria-disabled') === 'true'
-                        || /(^|\\s|_|-)(disabled|is-disabled|weui_btn_disabled)(\\s|$)/i.test(el.className || '')
+                        || /(^|\\s|_|-)(disabled|is-disabled|weui_btn_disabled)(\\s|$)/i.test(el.className || ''),
+                    text: ((el.innerText || el.value || '') + '').replace(/\\s+/g, '').slice(0, 24),
+                    className: String(el.className || '').trim().slice(0, 60)
                 })"""
             )
         except PlaywrightError:
@@ -1573,7 +1696,193 @@ class WeComAutomation:
         flags: list[str] = ["可见" if state.get("visible") else "不可见"]
         if state.get("disabled"):
             flags.append("disabled")
-        return "/".join(flags)
+        label = "/".join(flags)
+        if state.get("text"):
+            label += "/文字=" + str(state["text"])
+        if state.get("className"):
+            label += "/class=" + str(state["className"])
+        return label
+
+    async def _confirm_button_detail(self, locator: Any) -> dict[str, Any]:
+        """点击前记录确定按钮详情（disabled/aria-disabled/文字/class/位置），供诊断与点击命中检测。"""
+        from playwright.async_api import Error as PlaywrightError
+
+        try:
+            detail = await locator.evaluate(
+                """el => {
+                    const r = el.getBoundingClientRect();
+                    return {
+                        visible: !!(r.width || r.height || el.getClientRects().length),
+                        disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true'
+                            || /(^|\\s|_|-)(disabled|is-disabled|weui_btn_disabled)(\\s|$)/i.test(el.className || ''),
+                        text: ((el.innerText || el.value || '') + '').replace(/\\s+/g, '').slice(0, 24),
+                        className: String(el.className || '').trim().slice(0, 60),
+                        tag: (el.tagName || '').toLowerCase(),
+                        rect: {x: r.left, y: r.top, w: r.width, h: r.height}
+                    };
+                }"""
+            )
+        except PlaywrightError:
+            return {}
+        return detail if isinstance(detail, dict) else {}
+
+    async def _hit_test_confirm(self, page: Any, rect: dict[str, Any] | None) -> str:
+        """点击后在按钮中心做 elementFromPoint，判断是否被遮挡/点歪（只返回元素 tag.class 与少量文字）。"""
+        from playwright.async_api import Error as PlaywrightError
+
+        if not rect or not rect.get("w") or not rect.get("h"):
+            return ""
+        point = {"x": rect.get("x", 0) + rect.get("w", 0) / 2, "y": rect.get("y", 0) + rect.get("h", 0) / 2}
+        try:
+            hit = await page.evaluate(
+                """(pt) => {
+                    const el = document.elementFromPoint(pt.x, pt.y);
+                    if (!el) return '';
+                    const tag = (el.tagName || '').toLowerCase();
+                    const cls = String(el.className || '').trim().split(/\\s+/).slice(0, 2).join('.');
+                    const text = ((el.innerText || el.value || '') + '').replace(/\\s+/g, '').slice(0, 24);
+                    return tag + (cls ? '.' + cls : '') + (text ? '「' + text + '」' : '');
+                }""",
+                point,
+            )
+        except PlaywrightError:
+            return ""
+        return scrub_message(str(hit), 60)
+
+    async def _dom_summary(self, page: Any) -> list[str]:
+        """页面 DOM 结构摘要：class/id 含 ipConfig/dialog/captcha/verify/slider/tip/toast/error 的元素（最多 10 个）。"""
+        from playwright.async_api import Error as PlaywrightError
+
+        try:
+            items = await page.evaluate(
+                """() => {
+                    const kw = ['ipconfig', 'dialog', 'captcha', 'verify', 'slider', 'tip', 'toast', 'error'];
+                    const skip = ['script', 'style', 'noscript', 'head', 'meta', 'link', 'title'];
+                    const out = [];
+                    for (const el of document.querySelectorAll('*')) {
+                        if (out.length >= 10) break;
+                        const tag = (el.tagName || '').toLowerCase();
+                        if (skip.includes(tag)) continue;
+                        const cls = typeof el.className === 'string' ? el.className : '';
+                        const id = String(el.id || '');
+                        const key = (cls + ' ' + id).toLowerCase();
+                        if (!kw.some(k => key.includes(k))) continue;
+                        const r = el.getBoundingClientRect();
+                        const st = window.getComputedStyle(el);
+                        const visible = !!(r.width > 0 && r.height > 0
+                            && st.display !== 'none' && st.visibility !== 'hidden');
+                        const text = ((el.innerText || '') + '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+                        out.push({tag, cls: cls.trim().slice(0, 48), id: id.slice(0, 24), visible, text});
+                    }
+                    return out;
+                }"""
+            )
+        except PlaywrightError:
+            return []
+        result: list[str] = []
+        for item in items or []:
+            if not isinstance(item, dict) or len(result) >= 10:
+                continue
+            selector = str(item.get("tag") or "")
+            cls = str(item.get("cls") or "").strip()
+            if cls:
+                selector += "." + ".".join(cls.split()[:2])
+            ident = str(item.get("id") or "")
+            if ident:
+                selector += "#" + ident
+            vis = "可见" if item.get("visible") else "隐藏"
+            text = scrub_message(str(item.get("text") or ""), 40)
+            entry = f"{selector}({vis})" + (f":{text}" if text else "")
+            result.append(scrub_message(entry, 90))
+        return result
+
+    async def _security_verification_detail(self, page: Any) -> str:
+        """检测企业微信验证码/滑块/安全验证形态（验证码面板、确认按钮、验证类元素/iframe）。"""
+        from playwright.async_api import Error as PlaywrightError
+
+        hits: list[str] = []
+        for selector in (
+            ".receive_captcha_panel",
+            ".confirm_btn",
+            "[class*='captcha']",
+            "[class*='Captcha']",
+            "[class*='slider']",
+            "[class*='Slider']",
+            "[class*='verify']",
+            "[class*='Verify']",
+        ):
+            locator = page.locator(selector).first
+            try:
+                if await locator.count() > 0 and await locator.is_visible():
+                    hits.append(selector)
+                    break
+            except PlaywrightError:
+                continue
+        if not hits:
+            try:
+                frames = list(getattr(page, "frames", []) or [])
+            except Exception:  # noqa: BLE001
+                frames = []
+            for frame in frames[1:]:
+                try:
+                    url = str(getattr(frame, "url", "") or "")
+                except Exception:  # noqa: BLE001
+                    url = ""
+                low = url.lower()
+                if any(key in low for key in ("captcha", "verify", "slider")):
+                    hits.append("iframe:" + url_diag(url))
+                    break
+        if not hits:
+            return ""
+        return "检测到 " + "、".join(hits[:2])
+
+    async def _frames_summary(self, page: Any) -> str:
+        try:
+            frames = list(getattr(page, "frames", []) or [])
+        except Exception:  # noqa: BLE001
+            frames = []
+        items: list[str] = []
+        for frame in frames[:4]:
+            try:
+                url = str(getattr(frame, "url", "") or "")
+            except Exception:  # noqa: BLE001
+                url = ""
+            diag = url_diag(url)
+            if diag not in items:
+                items.append(diag)
+        return "frames=" + (scrub_message("；".join(items), 120) if items else "空")
+
+    async def _popup_pages_summary(self, pages: list[Any]) -> str:
+        if not pages:
+            return "新窗口=无"
+        items: list[str] = []
+        for popup in pages[:3]:
+            try:
+                url = str(getattr(popup, "url", "") or "")
+            except Exception:  # noqa: BLE001
+                url = ""
+            items.append(url_diag(url))
+        return "新窗口=" + scrub_message("、".join(items), 100)
+
+    async def _iframes_summary(self, page: Any) -> str:
+        from playwright.async_api import Error as PlaywrightError
+
+        try:
+            frames = page.locator("iframe")
+            count = await frames.count()
+        except PlaywrightError:
+            return "iframe=读取失败"
+        if count == 0:
+            return "iframe=0"
+        srcs: list[str] = []
+        for index in range(min(count, 3)):
+            item = frames.nth(index)
+            try:
+                src = str(await item.get_attribute("src") or "")
+            except PlaywrightError:
+                src = ""
+            srcs.append(url_diag(src) if src else "空")
+        return f"iframe={count}({'、'.join(srcs)})"
 
     async def _page_hint_texts(self, page: Any) -> list[str]:
         """收集页面上可见的 toast/提示类元素文字（少量、截断，仅用于诊断）。"""
@@ -1607,12 +1916,12 @@ class WeComAutomation:
         *,
         write_note: str = "",
         network: list[dict[str, Any]] | None = None,
+        websockets: list[str] | None = None,
+        probe: dict[str, Any] | None = None,
+        dialogs: list[dict[str, str]] | None = None,
+        popups: list[Any] | None = None,
     ) -> str:
-        """可信 IP 弹窗失败诊断：弹窗/编辑框/按钮状态 + 弹窗与页面可见文案 + 网络 + 页面摘要。
-
-        只含可见状态与截断文本（弹窗文字前 200 字、按钮文字 ~100 字、页面提示 ~120 字），
-        不包含 Cookie/Token、请求头/请求体或整页 HTML。
-        """
+        """可信 IP 弹窗失败诊断（只含状态/截断文本/去 query 的请求摘要，不含 Cookie/Token/headers/整页 HTML）。"""
         from playwright.async_api import Error as PlaywrightError
 
         parts: list[str] = []
@@ -1657,17 +1966,49 @@ class WeComAutomation:
         if write_note:
             parts.append(write_note)
 
+        # 网络/请求摘要尽量靠前，保证即使事件消息被截断也能看到关键证据
+        if network is not None:
+            parts.append(_format_network_diag(network, websockets))
+
+        if probe:
+            before = probe.get("confirm_before") or {}
+            hit = str(probe.get("hit") or "")
+            if hit:
+                ctext = str(before.get("text") or "")
+                cclass = str(before.get("className") or "").split(" ")[0].strip() if before.get("className") else ""
+                matched = bool((ctext and ctext in hit) or (cclass and cclass in hit))
+                parts.append("点击命中=" + hit + ("(命中确定按钮)" if matched else "(未命中确定按钮)"))
+            actions = [str(a) for a in (probe.get("actions") or [])]
+            parts.append("探测=" + (scrub_message("；".join(actions), 120) if actions else "无"))
+
+        security = await self._security_verification_detail(page)
+        parts.append("安全验证=" + (security or "无"))
+
+        if dialogs:
+            counts: dict[str, int] = {}
+            order: list[str] = []
+            for d in dialogs[:5]:
+                key = f"{d.get('type') or '?'}「{d.get('message') or ''}」"
+                if key not in counts:
+                    counts[key] = 0
+                    order.append(key)
+                counts[key] += 1
+            items = [f"{k}×{counts[k]}" if counts[k] > 1 else k for k in order]
+            parts.append("原生对话框=" + scrub_message("；".join(items[:3]), 100))
+        else:
+            parts.append("原生对话框=无")
+
+        hint_texts = await self._page_hint_texts(page)
+        if hint_texts:
+            parts.append("页面提示=" + scrub_message("、".join(hint_texts), 90))
+
         dialog_text = ""
+        button_texts: list[str] = []
         if dialog is not None:
             try:
-                dialog_text = scrub_message(await dialog.inner_text(timeout=500), 200)
+                dialog_text = scrub_message(await dialog.inner_text(timeout=500), 170)
             except PlaywrightError:
                 dialog_text = ""
-        if dialog_text:
-            parts.append("弹窗文字=" + dialog_text)
-
-        texts: list[str] = []
-        if dialog is not None:
             nodes = dialog.locator("button, a, [role='button'], input[type='button'], input[type='submit']")
             try:
                 count = min(await nodes.count(), 12)
@@ -1681,22 +2022,51 @@ class WeComAutomation:
                     text = scrub_message(await node.inner_text(timeout=300), 24)
                 except PlaywrightError:
                     continue
-                if text and text not in texts:
-                    texts.append(text)
-                if len(texts) >= 8:
+                if text and text not in button_texts:
+                    button_texts.append(text)
+                if len(button_texts) >= 8:
                     break
-        if texts:
-            parts.append("弹窗文案=" + scrub_message("、".join(texts), 100))
+        elif visible_ta is not None:
+            # 真实页面弹窗容器类名未必匹配 DIALOG_SELECTORS：从编辑框向上找最近的 dialog/popup 容器
+            try:
+                fallback = await visible_ta.evaluate(
+                    """el => {
+                        const box = el.closest("[class*='dialog'], [class*='Dialog'], [class*='popup']," +
+                            " [class*='Popup'], [role='dialog'], [class*='modal'], [class*='Modal']")
+                            || el.parentElement;
+                        if (!box) return {text: '', buttons: []};
+                        const text = ((box.innerText || '') + '').replace(/\\s+/g, ' ').trim().slice(0, 170);
+                        const btns = Array.from(box.querySelectorAll(
+                            "button, a, [role='button'], input[type='button'], input[type='submit']"))
+                            .filter(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; })
+                            .map(b => ((b.innerText || b.value || '') + '').trim())
+                            .filter(t => t && t.length <= 24);
+                        return {text, buttons: btns.slice(0, 8)};
+                    }"""
+                )
+            except PlaywrightError:
+                fallback = {}
+            if isinstance(fallback, dict):
+                dialog_text = scrub_message(str(fallback.get("text") or ""), 170)
+                raw_btns = fallback.get("buttons")
+                if isinstance(raw_btns, list):
+                    button_texts = [scrub_message(str(t), 24) for t in raw_btns if str(t).strip()][:8]
+        if dialog_text:
+            parts.append("弹窗文字=" + dialog_text)
+        if button_texts:
+            parts.append("弹窗文案=" + scrub_message("、".join(button_texts), 70))
 
-        hint_texts = await self._page_hint_texts(page)
-        if hint_texts:
-            parts.append("页面提示=" + scrub_message("、".join(hint_texts), 120))
+        dom_items = await self._dom_summary(page)
+        if dom_items:
+            parts.append("DOM=" + scrub_message("；".join(dom_items), 300))
+
+        parts.append(await self._frames_summary(page))
+        parts.append(await self._popup_pages_summary(popups or []))
+        parts.append(await self._iframes_summary(page))
 
         error_text = await self._visible_error_text(page)
         if error_text:
             parts.append("错误提示=" + error_text)
-        if network is not None:
-            parts.append(_format_network_diag(network))
         return "；".join(parts) + "；" + await page_diag(page)
 
     async def _wait_textarea_ready(self, page: Any, timeout_s: float) -> tuple[Any | None, str]:
@@ -1746,35 +2116,54 @@ class WeComAutomation:
         context = await self.browser.new_context(storage_state=storage_state)
         try:
             page = await context.new_page()
-            page.on("dialog", _auto_accept_dialog)
-            # 点击「确定」后捕获 XHR/fetch 响应（只记 method/host+path/状态/errcode/errmsg，不记 headers/cookie/请求体）
+            # 点击「确定」后全量记录请求/响应/WebSocket（只记 method、host+path（去 query）、
+            # resource_type、状态与 JSON 的 errcode/errmsg；绝不记 headers、Cookie、请求体或响应正文）
             network: list[dict[str, Any]] = []
             network_tasks: list[asyncio.Task[Any]] = []
+            request_map: dict[int, dict[str, Any]] = {}
+            websockets: list[str] = []
+            native_dialogs: list[dict[str, str]] = []
+            popup_pages: list[Any] = []
             capture_network = {"on": False}
+
+            def _record_request(request: Any) -> dict[str, Any] | None:
+                try:
+                    if len(network) >= 30:
+                        return None
+                    entry: dict[str, Any] = {
+                        "method": request.method,
+                        "url": request.url,
+                        "resource_type": request.resource_type,
+                        "status": None,
+                        "errcode": None,
+                        "errmsg": "",
+                    }
+                except Exception:  # noqa: BLE001
+                    return None
+                network.append(entry)
+                request_map[id(request)] = entry
+                return entry
+
+            def _on_request(request: Any) -> None:
+                if capture_network["on"]:
+                    _record_request(request)
 
             def _on_response(response: Any) -> None:
                 if not capture_network["on"]:
                     return
                 try:
                     request = response.request
-                    if request.resource_type not in ("xhr", "fetch"):
+                    entry = request_map.get(id(request))
+                    if entry is None:
+                        entry = _record_request(request)
+                    if entry is None:
                         return
-                    if len(network) >= 20:
-                        return
-                    entry: dict[str, Any] = {
-                        "method": request.method,
-                        "url": response.url,
-                        "status": response.status,
-                        "errcode": None,
-                        "errmsg": "",
-                    }
+                    entry["status"] = response.status
                 except Exception:  # noqa: BLE001
                     return
-                network.append(entry)
+                item, resp = entry, response
 
-                async def _read_json(
-                    item: dict[str, Any] = entry, resp: Any = response
-                ) -> None:
+                async def _read_json() -> None:
                     try:
                         payload = await resp.json()
                     except Exception:  # noqa: BLE001 - 非 JSON 响应不影响主流程
@@ -1792,7 +2181,52 @@ class WeComAutomation:
                 except RuntimeError:
                     pass
 
+            def _on_requestfailed(request: Any) -> None:
+                if not capture_network["on"]:
+                    return
+                try:
+                    entry = request_map.get(id(request))
+                    if entry is not None and entry.get("status") is None:
+                        entry["status"] = "failed"
+                except Exception:  # noqa: BLE001
+                    pass
+
+            def _on_websocket(ws: Any) -> None:
+                if not capture_network["on"]:
+                    return
+                try:
+                    url = ws.url
+                except Exception:  # noqa: BLE001
+                    return
+                if len(websockets) < 5:
+                    websockets.append(url_diag(str(url)))
+
+            def _on_dialog(dialog: Any) -> None:
+                try:
+                    dtype = str(getattr(dialog, "type", "") or "")
+                    text = scrub_message(str(getattr(dialog, "message", "") or ""), 40)
+                except Exception:  # noqa: BLE001
+                    dtype, text = "", ""
+                if len(native_dialogs) < 5:
+                    native_dialogs.append({"type": dtype, "message": text})
+                try:
+                    asyncio.get_running_loop().create_task(dialog.accept())
+                except Exception:  # noqa: BLE001 - 对话框处理失败不影响主流程
+                    pass
+
+            def _on_page(new_page: Any) -> None:
+                try:
+                    if len(popup_pages) < 5:
+                        popup_pages.append(new_page)
+                except Exception:  # noqa: BLE001
+                    pass
+
+            context.on("page", _on_page)
+            page.on("dialog", _on_dialog)
+            page.on("request", _on_request)
             page.on("response", _on_response)
+            page.on("requestfailed", _on_requestfailed)
+            page.on("websocket", _on_websocket)
             url = app_admin_url(self.settings.wecom_origin, app_id)
             timeout_ms = self.page_timeout_ms
 
@@ -1860,6 +2294,21 @@ class WeComAutomation:
                 pass
 
             write_note = ""
+            probe_state: dict[str, Any] = {"actions": []}
+
+            async def _diag(ta: Any = None) -> str:
+                await self._flush_network(network_tasks)
+                return await self._ip_dialog_diag(
+                    page,
+                    ta,
+                    write_note=write_note,
+                    network=network,
+                    websockets=websockets,
+                    probe=probe_state,
+                    dialogs=native_dialogs,
+                    popups=popup_pages,
+                )
+
             try:
                 textarea = await self._open_ip_config_dialog(page)
                 # 弹窗加载/重渲染后可能换了节点：读取前重新定位一次
@@ -1887,9 +2336,10 @@ class WeComAutomation:
                 )
                 confirm = await self._resolve_visible(page, CONFIRM_SELECTORS)
                 if confirm is None:
-                    diag = await self._ip_dialog_diag(page, textarea, write_note=write_note)
+                    diag = await _diag(textarea)
                     await self._close_dialog_quietly(page)
                     return UpdateResult(False, "未找到「确定」按钮，无法保存可信 IP：" + diag)
+                probe_state["confirm_before"] = await self._confirm_button_detail(confirm)
                 capture_network["on"] = True
                 try:
                     await confirm.click(timeout=max(2000, self.action_timeout_ms))
@@ -1899,20 +2349,28 @@ class WeComAutomation:
                     except PlaywrightError:
                         return UpdateResult(
                             False,
-                            "无法点击「确定」按钮保存可信 IP："
-                            + await self._ip_dialog_diag(
-                                page, textarea, write_note=write_note, network=network
-                            ),
+                            "无法点击「确定」按钮保存可信 IP：" + await _diag(textarea),
                         )
+                probe_state["hit"] = await self._hit_test_confirm(
+                    page, (probe_state.get("confirm_before") or {}).get("rect")
+                )
 
                 closed_state, detail = await self._wait_dialog_closed_or_error(
-                    page, network=network, network_tasks=network_tasks
+                    page, network=network, network_tasks=network_tasks, probe=probe_state
                 )
                 await self._flush_network(network_tasks)
-                if closed_state == "error":
-                    diag = await self._ip_dialog_diag(
-                        page, textarea, write_note=write_note, network=network
+                if closed_state == "security":
+                    diag = await _diag(textarea)
+                    await self._close_dialog_quietly(page)
+                    return UpdateResult(
+                        False,
+                        "企业微信要求安全验证，请在管理后台手动保存一次该应用的可信 IP（"
+                        + detail
+                        + "）；"
+                        + diag,
                     )
+                if closed_state == "error":
+                    diag = await _diag(textarea)
                     await self._close_dialog_quietly(page)
                     return UpdateResult(False, "保存后配置弹窗未关闭：" + detail + "；" + diag)
                 if closed_state == "timeout":
@@ -1920,9 +2378,7 @@ class WeComAutomation:
                         False,
                         "保存后配置弹窗未关闭（等待 "
                         f"{round(self._confirm_wait_seconds())} 秒，可能页面卡顿或校验拦截）："
-                        + await self._ip_dialog_diag(
-                            page, textarea, write_note=write_note, network=network
-                        ),
+                        + await _diag(textarea),
                     )
                 if closed_state == "saved_open":
                     # 保存接口已返回成功但弹窗没关：收起弹窗并重新打开回读校验
@@ -1939,9 +2395,7 @@ class WeComAutomation:
                             "保存接口返回成功但弹窗未关闭，且无法重新打开配置弹窗确认："
                             + str(exc)
                             + "；"
-                            + await self._ip_dialog_diag(
-                                page, None, write_note=write_note, network=network
-                            ),
+                            + await _diag(None),
                         )
                     except PlaywrightError as exc:
                         return UpdateResult(
@@ -1949,16 +2403,12 @@ class WeComAutomation:
                             "保存接口返回成功但弹窗未关闭，且无法重新打开配置弹窗确认："
                             + scrub_message(str(exc), 120)
                             + "；"
-                            + await self._ip_dialog_diag(
-                                page, None, write_note=write_note, network=network
-                            ),
+                            + await _diag(None),
                         )
                     after_ips = parse_ipv4s(after_text)
                     missing = [ip for ip in merged if ip not in after_ips]
                     if missing:
-                        diag = await self._ip_dialog_diag(
-                            page, None, write_note=write_note, network=network
-                        )
+                        diag = await _diag(None)
                         await self._close_dialog_quietly(page)
                         current = "、".join(after_ips) if after_ips else "空"
                         return UpdateResult(
@@ -2008,9 +2458,7 @@ class WeComAutomation:
                     "操作超时："
                     + scrub_message(str(exc), 120)
                     + "；"
-                    + await self._ip_dialog_diag(
-                        page, None, write_note=write_note, network=network
-                    ),
+                    + await _diag(None),
                 )
             except PlaywrightError as exc:
                 return UpdateResult(
@@ -2018,9 +2466,7 @@ class WeComAutomation:
                     "浏览器操作失败："
                     + scrub_message(str(exc), 120)
                     + "；"
-                    + await self._ip_dialog_diag(
-                        page, None, write_note=write_note, network=network
-                    ),
+                    + await _diag(None),
                 )
         finally:
             try:

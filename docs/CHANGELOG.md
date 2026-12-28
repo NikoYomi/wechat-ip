@@ -2,6 +2,18 @@
 
 > 当前版本以 `pyproject.toml` 的 `version` 为唯一来源；发布说明见 [GitHub Releases](https://github.com/NikoYomi/wechat-ip/releases)。
 
+## v0.1.10 更新说明
+
+- **查清「点击确定后没有请求」的诊断**：点击「确定」后改用 `page.on("request")` 全量记录所有请求（不再只记 XHR/fetch）——`method`、`host+path`（去掉 query）、`resource_type`、状态、`requestfailed`；同时监听 `websocket`（只记 host+path）、`context.on("page")` 新开窗口/弹窗、`page.frames` 与 `iframe` 摘要；原生 JS `confirm()/alert()` 的 type 与消息前 40 字也会记进诊断（并自动接受，不卡住、不重复）。
+- **点击前后行为探测**：点击前记录确定按钮是否 disabled/aria-disabled、文字、class 与位置；点击后在按钮中心做 `document.elementFromPoint` 判断是否被遮挡/点歪（`点击命中=`）；页面 DOM 摘要收集 class/id 含 ipConfig/dialog/captcha/verify/slider/tip/toast/error 的元素（最多 10 个，tag+class+可见性+inner_text 前 80 字）。
+- **无请求时的多策略兜底触发**：点击确定后 1.5 秒内没有任何请求时，依次尝试「再次点击确定」「按 Enter」「聚焦编辑框退格并重输最后一个字符（`press_sequentially`，触发 input）后再点确定」，动作写入 `探测=` 诊断；一旦出现请求立即停止探测，不会重复保存。编辑框若已 `disabled` 则跳过键盘编辑并注明。
+- **安全验证明确提示**：检测到 `.receive_captcha_panel` / `.confirm_btn` / captcha/slider/verify 类可见元素或验证类 iframe 时，立即失败并返回「企业微信要求安全验证，请在管理后台手动保存一次该应用的可信 IP」；诊断新增 `安全验证=` 字段。
+- **弹窗容器兜底**：真实页面弹窗类名不匹配 `DIALOG_SELECTORS` 时，从编辑框向上找最近的 dialog/popup 容器读取 `弹窗文字=` 与 `弹窗文案=`（0.1.9 线上日志里这两个字段为空正是容器选择器未命中）。
+- **假站点测试**：新增无请求（0.1.9 线上场景）、重试点击生效、Enter 生效、键盘编辑后点击生效、原生 confirm、验证码面板+iframe、遮罩遮挡命中检测等场景，并验证网络诊断脱敏（去 query、不含 headers/Cookie/请求体）；后端 `pytest` 全部通过。
+- 版本号升至 0.1.10（`pyproject.toml` / `uv.lock` / `version.py` 默认值 / README / 测试与演示脚本同步更新）；README / 工作原理 / 排障 / 已知限制与待验证清单同步更新。
+
+---
+
 ## v0.1.9 更新说明
 
 - **点击「确定」后的等待与二次确认**：确认等待预算改为 `max(WECHATIP_CONFIRM_TIMEOUT（默认 20 秒，可配 3–120）, WECHATIP_ACTION_TIMEOUT)`；等待期间若出现配置弹窗之外的可见 dialog/modal（`.weui_desktop_dialog`、`[role='dialog']`、class 含 dialog/modal/popup/confirm 等）并带「确定/确认/确认修改/继续」按钮，自动点击一次（同一弹窗不重复点）。
