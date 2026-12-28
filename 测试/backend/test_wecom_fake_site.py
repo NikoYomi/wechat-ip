@@ -320,6 +320,101 @@ class TestUpdateApp:
             assert new_sid in env.state.sessions
 
 
+class TestUpdateAppRobustness:
+    """可信 IP 为空的新应用 / 编辑框不可编辑 / 弹窗关闭重试 / 失败诊断。"""
+
+    async def test_new_app_with_empty_trusted_ip_succeeds(self, tmp_path):
+        """从未配置过可信 IP 的新应用（列表为空）能正常写入并回读确认。"""
+        state = mock_wecom.MockWecomState(app_ips={"1000005": []})
+        async with make_env(tmp_path, state) as env:
+            await do_login(env)
+            result = await env.automation.update_app("1000005", ["192.0.2.99"])
+            assert result.ok is True, result.message
+            assert result.changed is True
+            assert state.app_ips["1000005"] == ["192.0.2.99"]
+            assert "192.0.2.99" in result.message
+
+    async def test_legacy_dialog_selectors_fallback(self, tmp_path):
+        """弹窗里没有 js_ipConfig_* 类名时，靠兜底选择器（.ip_config_dialog textarea / 文本按钮）完成保存。"""
+        state = mock_wecom.MockWecomState(app_ips={"1000002": []}, dialog_mode="legacy")
+        async with make_env(tmp_path, state) as env:
+            await do_login(env)
+            result = await env.automation.update_app("1000002", ["192.0.2.99"])
+            assert result.ok is True, result.message
+            assert state.app_ips["1000002"] == ["192.0.2.99"]
+
+    async def test_readonly_textarea_uses_js_fallback(self, tmp_path):
+        """编辑框一直 readonly：fill 超时后走键盘/JS 兜底写入，保存与回读仍成功。"""
+        state = mock_wecom.MockWecomState(app_ips={"1000002": []}, dialog_mode="readonly")
+        async with make_env(tmp_path, state, action_timeout=0.5) as env:
+            await do_login(env)
+            result = await env.automation.update_app("1000002", ["192.0.2.99"])
+            assert result.ok is True, result.message
+            assert state.app_ips["1000002"] == ["192.0.2.99"]
+            assert len(state.save_attempts) == 1
+
+    async def test_textarea_visible_but_disabled_waits_until_editable(self, tmp_path):
+        """编辑框先可见但 disabled，稍后才可编辑：等待可编辑再写入，不因过早 fill 超时失败。"""
+        state = mock_wecom.MockWecomState(
+            app_ips={"1000002": []}, textarea_enable_delay_ms=500
+        )
+        async with make_env(tmp_path, state, action_timeout=2.0) as env:
+            await do_login(env)
+            started = time.monotonic()
+            result = await env.automation.update_app("1000002", ["192.0.2.99"])
+            elapsed = time.monotonic() - started
+            assert result.ok is True, result.message
+            assert state.app_ips["1000002"] == ["192.0.2.99"]
+            assert elapsed >= 0.4, f"应等待编辑框变为可编辑，实际 {elapsed:.2f}s"
+
+    async def test_dialog_closes_after_open_reclicks_config(self, tmp_path):
+        """弹窗打开后立即关闭（新应用未初始化时的异常态）：自动重新点击「配置」再试并成功。"""
+        state = mock_wecom.MockWecomState(app_ips={"1000002": []}, dialog_mode="close_first")
+        async with make_env(tmp_path, state, action_timeout=0.7) as env:
+            await do_login(env)
+            result = await env.automation.update_app("1000002", ["192.0.2.99"])
+            assert result.ok is True, result.message
+            assert state.app_ips["1000002"] == ["192.0.2.99"]
+            # 打开弹窗（首次异常关闭 + 重开 + 保存后回读）= 至少 3 次加载可信 IP
+            assert state.dialog_open_count >= 3
+
+    async def test_write_failure_reports_dialog_diagnostics(self, tmp_path):
+        """写入全部兜底失败：错误信息含弹窗/编辑框状态、弹窗文案与页面摘要，且不含 Cookie/HTML。"""
+        state = mock_wecom.MockWecomState(
+            app_ips={"1000002": []}, dialog_mode="readonly_clear"
+        )
+        async with make_env(tmp_path, state, action_timeout=0.5) as env:
+            await do_login(env)
+            result = await env.automation.update_app("1000002", ["192.0.2.99"])
+            msg = result.message
+            assert result.ok is False
+            assert "写入可信 IP 失败" in msg
+            assert "弹窗=打开" in msg
+            assert "编辑框[textarea.js_ipConfig_textarea]=readonly" in msg
+            assert "弹窗文案=" in msg and "确定" in msg and "配置企业可信IP" in msg
+            assert "URL=" in msg and "/wework_admin/frame#apps/modApiApp/1000002" in msg
+            assert "标题=" in msg and "正文=" in msg
+            assert "<textarea" not in msg and "<div" not in msg
+            assert "sid=" not in msg and "Cookie" not in msg
+            assert state.save_attempts == []
+            assert state.app_ips["1000002"] == []
+
+    async def test_missing_confirm_button_reports_diagnostics(self, tmp_path):
+        """写入成功但找不到「确定」按钮：失败信息里能看到弹窗状态与可见文案。"""
+        state = mock_wecom.MockWecomState(app_ips={"1000002": []}, dialog_mode="no_confirm")
+        async with make_env(tmp_path, state) as env:
+            await do_login(env)
+            result = await env.automation.update_app("1000002", ["192.0.2.99"])
+            msg = result.message
+            assert result.ok is False
+            assert "未找到「确定」按钮" in msg
+            assert "弹窗=打开" in msg
+            assert "编辑框[textarea.js_ipConfig_textarea]=可见可编辑" in msg
+            assert "弹窗文案=" in msg and "取消" in msg
+            assert "URL=" in msg
+            assert state.app_ips["1000002"] == []
+
+
 class TestFetchAppName:
     async def test_fetch_app_name_reads_name_from_app_page(self, tmp_path):
         state = mock_wecom.MockWecomState(app_names={"1000002": "影视插件"})

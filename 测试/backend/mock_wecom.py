@@ -58,6 +58,12 @@ class MockWecomState:
         save_error: str = "保存失败：企业可信IP数量超出上限",
         max_ips: int = 3,
         rotate_cookie_on_frame: bool = False,
+        # 可信 IP 弹窗/编辑框行为：
+        # normal | legacy（非标准类名，靠兜底选择器）| readonly（编辑框只读，需 JS 兜底写入）
+        # | readonly_clear（只读且回清空，写入全失败→诊断）| close_first（首次打开后自动关闭）
+        # | no_confirm（不渲染确定按钮）
+        dialog_mode: str = "normal",
+        textarea_enable_delay_ms: float = 0.0,
     ) -> None:
         self.lock = threading.RLock()
         self.login_mode = login_mode
@@ -82,6 +88,10 @@ class MockWecomState:
         self.save_error = save_error
         self.max_ips = max_ips
         self.rotate_cookie_on_frame = rotate_cookie_on_frame
+        self.dialog_mode = dialog_mode
+        self.textarea_enable_delay_ms = textarea_enable_delay_ms
+        # 从「配置」打开弹窗的次数（用于验证关闭后重新打开）
+        self.dialog_open_count = 0
         self.requests: list[tuple[str, str]] = []
         self.login_page_views = 0
         self.qr_poll_count = 0
@@ -278,12 +288,17 @@ class MockWecomServer:
                     delay_ms = state.next_frame_delay_ms()
                     with state.lock:
                         name_style = state.app_name_style
+                        dialog_mode = state.dialog_mode
+                        ta_enable_delay = state.textarea_enable_delay_ms
                         if state.rotate_cookie_on_frame:
                             state.sessions.pop(sid, None)
                             new_sid = state._new_session()
                             headers["Set-Cookie"] = f"sid={new_sid}; Path=/; Max-Age=3600"
-                    html = frame_html_with_delay(delay_ms).replace(
-                        "__APP_NAME_STYLE__", name_style
+                    html = (
+                        frame_html_with_delay(delay_ms)
+                        .replace("__APP_NAME_STYLE__", name_style)
+                        .replace("__DIALOG_MODE__", dialog_mode)
+                        .replace("__TA_ENABLE_DELAY__", f"{float(ta_enable_delay):g}")
                     )
                     return self._html(200, html, headers)
 
@@ -301,6 +316,7 @@ class MockWecomServer:
                         return self._json(401, {"ok": False, "message": "未登录"})
                     app_id = (parse_qs(parsed.query).get("id") or [""])[0]
                     with state.lock:
+                        state.dialog_open_count += 1
                         ips = list(state.app_ips.get(app_id, []))
                     return self._json(200, {"ok": True, "ips": ips})
 
@@ -485,11 +501,11 @@ FRAME_PAGE_HTML = """<!doctype html>
   ._mod_card { border: 1px solid #ddd; border-radius: 6px; padding: 16px; margin-top: 16px; max-width: 560px; }
   ._mod_card_operationLink { margin-left: 12px; color: #1e3a5f; cursor: pointer; }
   .ip_config_dialog { margin-top: 16px; }
-  .js_ipConfig_textarea { width: 100%; height: 120px; font-size: 14px; padding: 8px; box-sizing: border-box; }
+  .js_ipConfig_textarea, .plain_ip_textarea { width: 100%; height: 120px; font-size: 14px; padding: 8px; box-sizing: border-box; }
   .error_tip { color: #c00; margin-top: 8px; }
-  .js_ipConfig_confirmBtn, .js_ipConfig_cancelBtn { display: inline-block; margin-top: 10px; margin-right: 10px;
+  .js_ipConfig_confirmBtn, .js_ipConfig_cancelBtn, .plain_confirm, .plain_cancel { display: inline-block; margin-top: 10px; margin-right: 10px;
     padding: 8px 16px; cursor: pointer; border-radius: 4px; }
-  .js_ipConfig_confirmBtn { background: #1e3a5f; color: #fff; }
+  .js_ipConfig_confirmBtn, .plain_confirm { background: #1e3a5f; color: #fff; }
 </style></head>
 <body>
   <div id="_hmt_click">
@@ -505,6 +521,8 @@ FRAME_PAGE_HTML = """<!doctype html>
   (function () {
     var root = document.getElementById('app_root');
     var nameStyle = "__APP_NAME_STYLE__";
+    var dialogMode = "__DIALOG_MODE__";
+    var taEnableDelayMs = parseFloat("__TA_ENABLE_DELAY__") || 0;
     function esc(s) {
       return String(s == null ? '' : s)
         .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -550,6 +568,17 @@ FRAME_PAGE_HTML = """<!doctype html>
             document.title = d.name + ' - 企业微信';
           }
         }
+        var taClass = dialogMode === 'legacy' ? 'plain_ip_textarea' : 'js_ipConfig_textarea';
+        var taReadonly = (dialogMode === 'readonly' || dialogMode === 'readonly_clear') ? ' readonly' : '';
+        var confirmHtml = '';
+        if (dialogMode !== 'no_confirm') {
+          confirmHtml = dialogMode === 'legacy'
+            ? '<button type="button" class="plain_confirm">确定</button>'
+            : '<a href="javascript:;" class="js_ipConfig_confirmBtn">确定</a>';
+        }
+        var cancelHtml = dialogMode === 'legacy'
+          ? '<button type="button" class="plain_cancel">取消</button>'
+          : '<a href="javascript:;" class="js_ipConfig_cancelBtn">取消</a>';
         root.innerHTML =
           nameHtml +
           '<div class="js_show_ipConfig_dialog">' +
@@ -559,31 +588,54 @@ FRAME_PAGE_HTML = """<!doctype html>
             '</div>' +
             '<div class="ip_config_dialog" style="display:none">' +
               '<div class="dialog_title">配置企业可信IP</div>' +
-              '<textarea class="js_ipConfig_textarea"></textarea>' +
+              '<textarea class="' + taClass + '"' + taReadonly + '></textarea>' +
               '<div class="error_tip" style="display:none"></div>' +
               '<div>' +
-                '<a href="javascript:;" class="js_ipConfig_cancelBtn">取消</a>' +
-                '<a href="javascript:;" class="js_ipConfig_confirmBtn">确定</a>' +
+                cancelHtml +
+                confirmHtml +
               '</div>' +
             '</div>' +
           '</div>';
         var link = root.querySelector('._mod_card_operationLink');
         var dialog = root.querySelector('.ip_config_dialog');
-        var ta = root.querySelector('.js_ipConfig_textarea');
+        var ta = root.querySelector('.ip_config_dialog textarea');
         var err = root.querySelector('.error_tip');
+        var cancelBtn = root.querySelector('.js_ipConfig_cancelBtn, .plain_cancel');
+        var confirmBtn = root.querySelector('.js_ipConfig_confirmBtn, .plain_confirm');
+        if (dialogMode === 'readonly_clear') {
+          // 模拟受控组件拒绝写入：任何输入事件后都把值清空
+          ta.addEventListener('input', function () { ta.value = ''; });
+        }
         link.addEventListener('click', function () {
           fetch('/wework_admin/api/app/trusted_ips?id=' + encodeURIComponent(appId), { credentials: 'include' })
             .then(function (r) { return r.json(); })
             .then(function (d) {
               ta.value = (d.ips || []).join('\\n');
               err.style.display = 'none';
+              var closeFirst = dialogMode === 'close_first' && !window.__closeFirstDone;
+              if (closeFirst) {
+                // 模拟弹窗打开后立刻关闭/重渲染（新应用未初始化可信 IP 时的异常状态）
+                window.__closeFirstDone = true;
+                ta.disabled = true;
+                dialog.style.display = 'block';
+                setTimeout(function () {
+                  dialog.style.display = 'none';
+                  ta.disabled = false;
+                }, 250);
+                return;
+              }
               dialog.style.display = 'block';
+              if (taEnableDelayMs > 0) {
+                // 可见但暂不可编辑（初始化慢），稍后才允许编辑
+                ta.disabled = true;
+                setTimeout(function () { ta.disabled = false; }, taEnableDelayMs);
+              }
             });
         });
-        root.querySelector('.js_ipConfig_cancelBtn').addEventListener('click', function () {
+        if (cancelBtn) cancelBtn.addEventListener('click', function () {
           dialog.style.display = 'none';
         });
-        root.querySelector('.js_ipConfig_confirmBtn').addEventListener('click', function () {
+        if (confirmBtn) confirmBtn.addEventListener('click', function () {
           fetch('/wework_admin/api/app/trusted_ips', {
             method: 'POST', credentials: 'include',
             headers: { 'Content-Type': 'application/json' },

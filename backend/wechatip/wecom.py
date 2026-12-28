@@ -180,10 +180,53 @@ CONFIG_LINK_XPATH = (
     "//a[contains(@class,'_mod_card_operationLink') and normalize-space(text())='配置']"
 )
 TEXTAREA_SELECTOR = "textarea.js_ipConfig_textarea"
+# 兼容企业微信不同版本/不同应用弹窗结构（按顺序尝试，先标准选择器后兜底）。
+TEXTAREA_SELECTORS: tuple[str, ...] = (
+    TEXTAREA_SELECTOR,
+    ".ip_config_dialog textarea",
+    ".js_ipConfig_dialog textarea",
+    "[class*='ipConfig_dialog'] textarea",
+)
 CONFIRM_SELECTOR = ".js_ipConfig_confirmBtn"
+CONFIRM_SELECTORS: tuple[str, ...] = (
+    CONFIRM_SELECTOR,
+    ".ip_config_dialog .js_ipConfig_confirmBtn",
+    ".js_ipConfig_dialog .js_ipConfig_confirmBtn",
+    ".ip_config_dialog a:has-text('确定')",
+    ".ip_config_dialog button:has-text('确定')",
+    ".js_ipConfig_dialog a:has-text('确定')",
+    ".js_ipConfig_dialog button:has-text('确定')",
+)
 CANCEL_SELECTOR = ".js_ipConfig_cancelBtn"
+CANCEL_SELECTORS: tuple[str, ...] = (
+    CANCEL_SELECTOR,
+    ".ip_config_dialog .js_ipConfig_cancelBtn",
+    ".js_ipConfig_dialog .js_ipConfig_cancelBtn",
+    ".ip_config_dialog a:has-text('取消')",
+    ".ip_config_dialog button:has-text('取消')",
+)
+DIALOG_SELECTORS: tuple[str, ...] = (
+    ".ip_config_dialog",
+    ".js_ipConfig_dialog",
+)
 CAPTCHA_PANEL_SELECTOR = ".receive_captcha_panel"
 CAPTCHA_CONFIRM_SELECTOR = ".confirm_btn"
+
+# 兜底写入：绕过 actionability 检查，用原生 setter 赋值并触发 input/change，
+# 兼容 React/Vue 等受控组件（直接 el.value = ... 不会被框架识别）。
+_JS_SET_TEXTAREA_VALUE = """
+(el, value) => {
+  const proto = el instanceof HTMLTextAreaElement
+    ? HTMLTextAreaElement.prototype
+    : HTMLInputElement.prototype;
+  const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+  try { el.focus(); } catch (e) {}
+  if (desc && desc.set) desc.set.call(el, value); else el.value = value;
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  return el.value;
+}
+"""
 
 # 页面上可能出现的错误提示容器（用于把保存失败原因反馈给用户）。
 _ERROR_TEXT_SELECTORS: tuple[str, ...] = (
@@ -1168,28 +1211,39 @@ class WeComAutomation:
         )
 
     async def _open_ip_config_dialog(self, page: Any) -> Any:
-        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
-
+        """点击「配置」并等待编辑框真正可编辑；弹窗缺失/关闭/久不可编辑时重试一次。"""
+        wait_s = max(0.5, self.settings.action_timeout)
         await self._click_config_link(page)
-        textarea = page.locator(TEXTAREA_SELECTOR).first
-        try:
-            await textarea.wait_for(state="visible", timeout=max(2000, self.action_timeout_ms))
-        except PlaywrightTimeoutError as exc:
-            raise UpdateFlowError(
-                f"点击「配置」后未出现可信 IP 编辑框（等待 {round(self.settings.action_timeout)} 秒）"
-            ) from exc
-        return textarea
+        locator: Any | None = None
+        state = "missing"
+        for attempt in range(2):
+            locator, state = await self._wait_textarea_ready(page, wait_s)
+            if state == "editable":
+                return locator
+            if attempt == 0:
+                # 弹窗未出现/闪现后关闭，或可见但久不可编辑：收起后重新点击配置入口再试
+                if state == "not_editable":
+                    await self._close_dialog_quietly(page)
+                await asyncio.sleep(0.2)
+                try:
+                    await self._click_config_link(page)
+                except UpdateFlowError:
+                    if state != "not_editable":
+                        raise
+        if locator is not None and state == "not_editable":
+            # 编辑框可见但仍 disabled/readonly：交给写入步骤尝试键盘/JS 兜底
+            return locator
+        raise UpdateFlowError(
+            "点击「配置」后未出现可信 IP 编辑框（等待 "
+            f"{round(self.settings.action_timeout)} 秒）："
+            + await self._ip_dialog_diag(page)
+        )
 
-    async def _wait_dialog_closed_or_error(self, page: Any, textarea: Any) -> tuple[str, str]:
+    async def _wait_dialog_closed_or_error(self, page: Any) -> tuple[str, str]:
         """保存后等待弹窗关闭：一旦弹窗消失返回 closed，出现错误提示立即返回 error，超时返回 timeout。"""
-        from playwright.async_api import Error as PlaywrightError
-
         deadline = time.monotonic() + max(1.0, self.settings.action_timeout)
         while True:
-            try:
-                if not await textarea.is_visible():
-                    return "closed", ""
-            except PlaywrightError:
+            if await self._resolve_visible(page, TEXTAREA_SELECTORS) is None:
                 return "closed", ""
             detail = await self._visible_error_text(page)
             if detail:
@@ -1198,12 +1252,177 @@ class WeComAutomation:
                 return "timeout", ""
             await asyncio.sleep(0.35)
 
+    async def _textarea_value(self, locator: Any) -> str:
+        from playwright.async_api import Error as PlaywrightError
+
+        try:
+            return await locator.input_value(timeout=1000)
+        except PlaywrightError:
+            return ""
+
+    async def _write_textarea(self, page: Any, textarea: Any, value: str) -> None:
+        """写入编辑框：fill 失败时依次兜底「点击+键盘输入」「JS 赋值并触发 input 事件」。"""
+        from playwright.async_api import Error as PlaywrightError
+
+        timeout_ms = max(1000, min(self.action_timeout_ms, 5000))
+        errors: list[str] = []
+
+        # 1) fill（标准方式，自带 actionability 检查）
+        try:
+            await textarea.fill(value, timeout=timeout_ms)
+            return
+        except PlaywrightError as exc:
+            errors.append("fill:" + scrub_message(str(exc), 80))
+
+        # 弹窗可能已重渲染：重新定位，避免旧 locator 指向已卸载节点
+        current = await self._resolve_visible(page, TEXTAREA_SELECTORS) or textarea
+
+        # 2) 点击聚焦 + 全选清空 + 键盘输入（不依赖 fill 的可编辑/稳定检查）
+        try:
+            await current.click(timeout=min(1500, timeout_ms))
+            try:
+                await page.keyboard.press("ControlOrMeta+A")
+            except PlaywrightError:
+                await page.keyboard.press("Control+A")
+            await page.keyboard.press("Backspace")
+            await page.keyboard.insert_text(value)
+            if await self._textarea_value(current) == value:
+                return
+            errors.append("键盘输入:写入后内容不一致")
+        except PlaywrightError as exc:
+            errors.append("键盘输入:" + scrub_message(str(exc), 80))
+
+        # 3) JS 赋值并触发 input/change 事件（绕过动画/遮挡/readonly/disabled）
+        try:
+            current = await self._resolve_visible(page, TEXTAREA_SELECTORS) or textarea
+            await current.evaluate(_JS_SET_TEXTAREA_VALUE, value)
+            if await self._textarea_value(current) == value:
+                return
+            errors.append("JS赋值:写入后内容不一致")
+        except PlaywrightError as exc:
+            errors.append("JS赋值:" + scrub_message(str(exc), 80))
+
+        raise UpdateFlowError(
+            "写入可信 IP 失败（fill/键盘输入/JS 赋值均未成功："
+            + "；".join(errors[:3])
+            + "）："
+            + await self._ip_dialog_diag(page, current)
+        )
+
+    async def _resolve_visible(self, page: Any, selectors: tuple[str, ...]) -> Any | None:
+        """按顺序返回第一个存在且可见的 locator；都没有返回 None。"""
+        from playwright.async_api import Error as PlaywrightError
+
+        for selector in selectors:
+            locator = page.locator(selector).first
+            try:
+                if await locator.count() > 0 and await locator.is_visible():
+                    return locator
+            except PlaywrightError:
+                continue
+        return None
+
+    async def _ip_dialog_diag(self, page: Any, textarea: Any = None) -> str:
+        """可信 IP 弹窗失败诊断：弹窗/编辑框状态 + 少量可见文案 + 页面摘要。
+
+        只含可见状态与截断文本，不包含 Cookie/Token 或整页 HTML。
+        """
+        from playwright.async_api import Error as PlaywrightError
+
+        parts: list[str] = []
+        dialog = await self._resolve_visible(page, DIALOG_SELECTORS)
+        visible_ta = await self._resolve_visible(page, TEXTAREA_SELECTORS)
+        parts.append("弹窗=" + ("打开" if (dialog is not None or visible_ta is not None) else "未找到或已关闭"))
+
+        candidate = visible_ta or textarea
+        if candidate is None:
+            parts.append("编辑框=未找到")
+        else:
+            selector_hit = TEXTAREA_SELECTOR
+            for selector in TEXTAREA_SELECTORS:
+                try:
+                    if await page.locator(selector).count() > 0:
+                        selector_hit = selector
+                        break
+                except PlaywrightError:
+                    continue
+            try:
+                meta = await candidate.evaluate(
+                    """el => ({
+                        visible: !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length),
+                        disabled: !!el.disabled,
+                        readonly: !!el.readOnly
+                    })"""
+                )
+                flags: list[str] = []
+                if not meta.get("visible"):
+                    flags.append("不可见")
+                if meta.get("disabled"):
+                    flags.append("disabled")
+                if meta.get("readonly"):
+                    flags.append("readonly")
+                if not flags:
+                    flags.append("可见可编辑")
+                parts.append(f"编辑框[{selector_hit}]={'/'.join(flags)}")
+            except PlaywrightError:
+                parts.append(f"编辑框[{selector_hit}]=读取失败")
+
+        texts: list[str] = []
+        if dialog is not None:
+            nodes = dialog.locator(
+                "button, a, [class*='title'], [class*='Title'], [class*='tip'],"
+                " [class*='Tip'], [class*='error'], [class*='Error']"
+            )
+            try:
+                count = min(await nodes.count(), 12)
+            except PlaywrightError:
+                count = 0
+            for index in range(count):
+                node = nodes.nth(index)
+                try:
+                    if not await node.is_visible():
+                        continue
+                    text = scrub_message(await node.inner_text(timeout=300), 24)
+                except PlaywrightError:
+                    continue
+                if text and text not in texts:
+                    texts.append(text)
+                if len(texts) >= 6:
+                    break
+        if texts:
+            parts.append("弹窗文案=" + scrub_message("、".join(texts), 100))
+        error_text = await self._visible_error_text(page)
+        if error_text:
+            parts.append("错误提示=" + error_text)
+        return "；".join(parts) + "；" + await page_diag(page)
+
+    async def _wait_textarea_ready(self, page: Any, timeout_s: float) -> tuple[Any | None, str]:
+        """等待可见的 textarea 并确认其真正可编辑（不只是可见）。
+
+        一旦可编辑立即返回 (locator, "editable")；超时返回
+        (最后一个可见 locator 或 None, "not_editable" 或 "missing")。
+        """
+        from playwright.async_api import Error as PlaywrightError
+
+        deadline = time.monotonic() + max(0.2, timeout_s)
+        while True:
+            locator = await self._resolve_visible(page, TEXTAREA_SELECTORS)
+            if locator is not None:
+                try:
+                    if await locator.is_editable():
+                        return locator, "editable"
+                except PlaywrightError:
+                    pass
+            if time.monotonic() >= deadline:
+                return locator, ("not_editable" if locator is not None else "missing")
+            await asyncio.sleep(0.15)
+
     async def _close_dialog_quietly(self, page: Any) -> None:
         from playwright.async_api import Error as PlaywrightError
 
         try:
-            cancel = page.locator(CANCEL_SELECTOR).first
-            if await cancel.count() > 0 and await cancel.is_visible():
+            cancel = await self._resolve_visible(page, CANCEL_SELECTORS)
+            if cancel is not None:
                 await cancel.click(timeout=2000)
                 return
         except PlaywrightError:
@@ -1293,6 +1512,8 @@ class WeComAutomation:
 
             try:
                 textarea = await self._open_ip_config_dialog(page)
+                # 弹窗加载/重渲染后可能换了节点：读取前重新定位一次
+                textarea = await self._resolve_visible(page, TEXTAREA_SELECTORS) or textarea
                 existing_text = await textarea.input_value()
                 existing_ips = parse_ipv4s(existing_text)
                 merged = merge_trusted_ips(
@@ -1306,31 +1527,48 @@ class WeComAutomation:
                         changed=False,
                     )
 
-                await textarea.fill(
-                    join_trusted_ips(merged, self.settings.trusted_ip_separator)
+                await self._write_textarea(
+                    page, textarea, join_trusted_ips(merged, self.settings.trusted_ip_separator)
                 )
-                confirm = page.locator(CONFIRM_SELECTOR).first
-                if await confirm.count() == 0:
+                confirm = await self._resolve_visible(page, CONFIRM_SELECTORS)
+                if confirm is None:
+                    diag = await self._ip_dialog_diag(page, textarea)
                     await self._close_dialog_quietly(page)
-                    return UpdateResult(False, "未找到「确定」按钮，无法保存可信 IP")
-                await confirm.click(timeout=max(2000, self.action_timeout_ms))
+                    return UpdateResult(False, "未找到「确定」按钮，无法保存可信 IP：" + diag)
+                try:
+                    await confirm.click(timeout=max(2000, self.action_timeout_ms))
+                except PlaywrightError:
+                    try:
+                        await confirm.evaluate("el => el.click()")
+                    except PlaywrightError:
+                        return UpdateResult(
+                            False,
+                            "无法点击「确定」按钮保存可信 IP："
+                            + await self._ip_dialog_diag(page, textarea),
+                        )
 
-                closed_state, detail = await self._wait_dialog_closed_or_error(page, textarea)
+                closed_state, detail = await self._wait_dialog_closed_or_error(page)
                 if closed_state == "error":
                     return UpdateResult(False, "保存后配置弹窗未关闭：" + detail)
                 if closed_state == "timeout":
                     return UpdateResult(
                         False,
                         "保存后配置弹窗未关闭（等待 "
-                        f"{round(self.settings.action_timeout)} 秒，可能页面卡顿或校验拦截）",
+                        f"{round(self.settings.action_timeout)} 秒，可能页面卡顿或校验拦截）："
+                        + await self._ip_dialog_diag(page, textarea),
                     )
 
                 # 确认保存成功：重新打开弹窗回读
                 try:
                     textarea_again = await self._open_ip_config_dialog(page)
+                    textarea_again = (
+                        await self._resolve_visible(page, TEXTAREA_SELECTORS) or textarea_again
+                    )
                     after_text = await textarea_again.input_value()
-                except UpdateFlowError:
-                    return UpdateResult(False, "保存后无法重新打开配置弹窗，无法确认保存结果")
+                except UpdateFlowError as exc:
+                    return UpdateResult(
+                        False, "保存后无法重新打开配置弹窗，无法确认保存结果：" + str(exc)
+                    )
                 after_ips = parse_ipv4s(after_text)
                 missing = [ip for ip in merged if ip not in after_ips]
                 if missing:
@@ -1349,9 +1587,21 @@ class WeComAutomation:
             except UpdateFlowError as exc:
                 return UpdateResult(False, str(exc))
             except PlaywrightTimeoutError as exc:
-                return UpdateResult(False, "操作超时：" + scrub_message(str(exc), 120))
+                return UpdateResult(
+                    False,
+                    "操作超时："
+                    + scrub_message(str(exc), 120)
+                    + "；"
+                    + await self._ip_dialog_diag(page),
+                )
             except PlaywrightError as exc:
-                return UpdateResult(False, "浏览器操作失败：" + scrub_message(str(exc), 120))
+                return UpdateResult(
+                    False,
+                    "浏览器操作失败："
+                    + scrub_message(str(exc), 120)
+                    + "；"
+                    + await self._ip_dialog_diag(page),
+                )
         finally:
             try:
                 await context.close()

@@ -2,6 +2,16 @@
 
 > 当前版本以 `pyproject.toml` 的 `version` 为唯一来源；发布说明见 [GitHub Releases](https://github.com/NikoYomi/wechat-ip/releases)。
 
+## v0.1.8 更新说明
+
+- **可信 IP 为空/未配置的新应用更新更稳**：打开弹窗后不再只看 textarea 可见，而是等待其真正可编辑（`is_editable()`）；弹窗未出现、闪现后关闭或长时间不可编辑时自动重新点击「配置」入口再试一次。线上新加的第 5 个应用（可信 IP 为空）在 `Locator.fill` 处 10 秒超时的场景由此与写入兜底一起覆盖。
+- **写入与按钮多方式兜底**：`fill` 超时/失败时依次尝试「点击聚焦 + 全选清空 + 键盘输入」「JS 原生 setter 赋值并触发 `input`/`change` 事件」（绕过动画、遮挡、readonly/disabled 与受控组件），每次写入后回读确认；textarea 与「确定 / 取消」按钮支持多选择器（`textarea.js_ipConfig_textarea` → `.ip_config_dialog textarea` 等，`.js_ipConfig_confirmBtn` → 弹窗内「确定」按钮等），点击失败时退回 JS 点击。保存后仍走「等弹窗关闭 → 重新打开弹窗回读校验」。
+- **失败诊断可定位**：写入、点击「确定」、保存后弹窗未关闭、页面操作超时等失败信息都会附上简短诊断——`弹窗=打开/未找到或已关闭`、`编辑框[选择器]=可见可编辑/不可见/disabled/readonly`、弹窗内少量可见按钮与提示文字（如「配置企业可信IP、确定、取消」）、以及 `URL=/标题=/正文=` 页面摘要；不包含 Cookie/Token 或整页 HTML。
+- **测试与验证**：假站点新增可信 IP 为空的新应用、非标准类名 selectors、编辑框 readonly/先禁用后启用、弹窗打开后关闭重开、写入全失败诊断、缺少「确定」按钮诊断等场景（`测试/backend/test_wecom_fake_site.py` 的 `TestUpdateAppRobustness`）；README / 工作原理 / 排障 / 已知限制与待验证清单同步更新。
+- 版本号升至 0.1.8（`pyproject.toml` / `uv.lock` / `version.py` 默认值 / README / 测试与演示脚本同步更新）；后端 `pytest` 全部通过。
+
+---
+
 ## v0.1.7 更新说明
 
 - **前端整体重设计**：按 ui-ux-pro-max 的 Minimalism & Swiss Style + Developer Tool / IDE 配色重做全部页面与组件（登录页 / 登录弹窗 / 启动页、总览、应用管理、事件日志、设置四个 tab）；扁平单层面板 + 细分割线 + 留白分组，不再层层嵌套带边框卡片；桌面侧边栏 + 移动端底部导航；设置项「左标签 + 右控件/开关」行式布局、下划线标签页；页面内不放解释性段落，表单提示全部放进 placeholder（详见「精致前端」与「设置页」）。
