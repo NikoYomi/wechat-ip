@@ -543,11 +543,36 @@ class UpdateFlowError(Exception):
     """更新可信 IP 流程中的可预期失败（附带中文原因）。"""
 
 
+# 可判断的更新失败类别（空字符串 = 未分类的普通失败）
+FAILURE_NEED_RECEIVE_CONFIG = "need_receive_config"  # 应用未配置「接收消息 → 设置 API 接收」
+# 需要用户到企业微信管理后台手动处理的失败类别（可扩展）；通知模块据此做配置提醒
+USER_CONFIG_FAILURE_CATEGORIES = frozenset({FAILURE_NEED_RECEIVE_CONFIG})
+_RECEIVE_CONFIG_HINTS = ("接收消息", "设置 API 接收", "设置API接收", "API接收", "API 接收")
+
+
+def is_user_config_failure(category: str | None) -> bool:
+    """该失败类别是否属于「需要用户手动配置」类（可按类别扩展）。"""
+    return str(category or "") in USER_CONFIG_FAILURE_CATEGORIES
+
+
+def classify_update_failure(message: str) -> str:
+    """根据失败消息归类；无法归类返回空字符串。"""
+    text = str(message or "")
+    if any(keyword in text for keyword in _RECEIVE_CONFIG_HINTS):
+        return FAILURE_NEED_RECEIVE_CONFIG
+    return ""
+
+
 @dataclass
 class UpdateResult:
     ok: bool
     message: str
     changed: bool = False
+    category: str = ""
+
+    @property
+    def needs_user_config(self) -> bool:
+        return (not self.ok) and is_user_config_failure(self.category)
 
 
 @dataclass
@@ -2133,6 +2158,13 @@ class WeComAutomation:
             pass
 
     async def update_app(self, app_id: str, ips: list[str]) -> UpdateResult:
+        """把 ips 合并进应用已有可信 IP 并确认保存结果；失败时归类（category）。"""
+        result = await self._update_app_impl(app_id, ips)
+        if not result.ok and not result.category:
+            result.category = classify_update_failure(result.message)
+        return result
+
+    async def _update_app_impl(self, app_id: str, ips: list[str]) -> UpdateResult:
         """把 ips 合并进应用已有可信 IP 并确认保存结果。"""
         from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
 

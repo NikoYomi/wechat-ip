@@ -28,6 +28,9 @@ from wechatip.callback import (
     REPLY_LOGIN_WAIT_CAPTCHA,
     REPLY_NOT_NEEDED,
     REPLY_UNKNOWN,
+    REPLY_UPDATE_BUSY,
+    REPLY_UPDATE_FAILED,
+    REPLY_UPDATE_NO_APPS,
     REPLY_WRONG,
     classify_command,
     extract_captcha_code,
@@ -41,7 +44,7 @@ from wechatip.config import Settings
 from wechatip.db import Database
 from wechatip.notify import NOTIFY_KV_KEY, load_notify_config
 from wechatip.session import SessionStore
-from wechatip.wecom import SessionCheckInconclusive
+from wechatip.wecom import FAILURE_NEED_RECEIVE_CONFIG, SessionCheckInconclusive, UpdateResult
 from wechatip.wecom_crypto import (
     ERR_ILLEGAL_AES_KEY,
     ERR_VALIDATE_CORPID,
@@ -529,6 +532,18 @@ class TestAesAndCrypto:
             ("IP地址", "ip"),
             ("查看IP地址", "ip"),
             ("查一下ip？", "ip"),
+            ("更新IP", "update_ip"),
+            ("更新ip", "update_ip"),
+            (" 更新 ！", "update_ip"),
+            ("更新可信IP", "update_ip"),
+            ("更新可信IP地址", "update_ip"),
+            ("立即更新", "update_ip"),
+            ("立即更新可信IP", "update_ip"),
+            ("刷新IP", "update_ip"),
+            ("刷新 ip？", "update_ip"),
+            ("同步可信IP", "update_ip"),
+            ("帮我更新一下IP", "update_ip"),
+            ("UPDATE IP", "update_ip"),
             ("#123456", None),
             ("123456", None),
             ("今天天气怎么样", None),
@@ -1283,6 +1298,195 @@ class TestCallbackCommands:
             texts = texts_to(state, "zhangsan")
             assert len(texts) == 1 and "203.0.113.5" in texts[0]
 
+    # ---------- 「更新IP」命令 ----------
+    async def _seed_apps(self, env, *apps: tuple[str, str]) -> None:
+        for app_id, name in apps:
+            env.db.add_app(app_id)
+            if name:
+                env.db.set_app_name(app_id, name)
+
+    async def test_update_command_changed_ip_replies_updated_apps(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            await self._seed_apps(env, ("1000002", "股票复盘"), ("2000003", "消息助手"))
+            env.db.set_kv("last_ip", "198.51.100.7")
+            env.db.set_kv("last_synced_ip", "198.51.100.7")
+            await send_text(env, "更新IP", "3101")
+
+            assert env.app.state.scheduler.detector.calls == 1
+            assert env.automation.update_calls == [
+                ("1000002", ["203.0.113.5"]),
+                ("2000003", ["203.0.113.5"]),
+            ]
+            assert env.db.get_kv("last_ip") == "203.0.113.5"
+            assert env.db.get_kv("last_synced_ip") == "203.0.113.5"
+            texts = texts_to(state, "zhangsan")
+            assert len(texts) == 1
+            text = texts[0]
+            assert "🌐 公网 IP 已变化：198.51.100.7 → 203.0.113.5" in text
+            assert "✅ 已更新：股票复盘（1000002）、消息助手（2000003）" in text
+            assert "❌" not in text
+            messages = event_messages(env.db)
+            assert any("「更新IP」命令完成" in m for m in messages)
+            joined = "\n".join(messages)
+            assert SECRET not in joined and CB_TOKEN not in joined and CB_AES not in joined
+
+    async def test_update_command_same_ip_all_latest_still_replies(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            await self._seed_apps(env, ("1000002", "股票复盘"), ("2000003", "消息助手"))
+            for app_id in ("1000002", "2000003"):
+                env.automation.results[app_id] = UpdateResult(
+                    True, "可信 IP 已包含当前 IP，无需修改（共 1 个）", changed=False
+                )
+            env.db.set_kv("last_ip", "203.0.113.5")
+            env.db.set_kv("last_synced_ip", "203.0.113.5")
+            await send_text(env, "更新IP", "3102")
+
+            # IP 没有变化也要真实检查每个应用并回复
+            assert env.app.state.scheduler.detector.calls == 1
+            assert len(env.automation.update_calls) == 2
+            texts = texts_to(state, "zhangsan")
+            assert len(texts) == 1
+            assert "🌐 当前公网 IP：203.0.113.5（与上次一致）" in texts[0]
+            assert "✅ 已检查 2 个应用，可信 IP 均为最新" in texts[0]
+            assert "❌" not in texts[0]
+
+    async def test_update_command_same_ip_but_missing_app_is_filled(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            await self._seed_apps(env, ("1000002", "股票复盘"), ("2000003", "消息助手"))
+            env.automation.results["1000002"] = UpdateResult(
+                True, "可信 IP 已更新：203.0.113.5", changed=True
+            )
+            env.automation.results["2000003"] = UpdateResult(
+                True, "可信 IP 已包含当前 IP，无需修改（共 1 个）", changed=False
+            )
+            env.db.set_kv("last_ip", "203.0.113.5")
+            env.db.set_kv("last_synced_ip", "203.0.113.5")
+            await send_text(env, "刷新IP", "3103")
+
+            text = texts_to(state, "zhangsan")[0]
+            assert "🌐 当前公网 IP：203.0.113.5（与上次一致）" in text
+            assert "✅ 已更新：股票复盘（1000002）" in text
+            assert "✅ 已是最新：消息助手（2000003）" in text
+
+    async def test_update_command_partial_failure_lists_reason_and_config_hint(
+        self, tmp_path, mock_api
+    ):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            await self._seed_apps(env, ("1000002", "股票复盘"), ("2000003", "消息助手"))
+            env.automation.results["2000003"] = UpdateResult(
+                False,
+                "保存后配置弹窗未关闭（等待 20 秒）：提示=点击确定后未发出任何保存请求："
+                "请先在管理后台为该应用配置「接收消息 → 设置 API 接收」（URL / Token / EncodingAESKey）",
+                category=FAILURE_NEED_RECEIVE_CONFIG,
+            )
+            await send_text(env, "立即更新", "3104")
+
+            text = texts_to(state, "zhangsan")[0]
+            assert "✅ 已更新：股票复盘（1000002）" in text
+            assert "❌ 失败：消息助手（2000003）：" in text
+            assert "接收消息 → 设置 API 接收" in text
+            assert "🛠 请在管理后台为 消息助手（2000003） 的「接收消息 → 设置 API 接收」" in text
+            assert "URL / Token / EncodingAESKey" in text
+            assert "配好后再发送「更新IP」" in text
+
+    async def test_update_command_busy_replies_wait_and_does_not_update(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            await self._seed_apps(env, ("1000002", "股票复盘"))
+            scheduler = env.app.state.scheduler
+            await scheduler._run_lock.acquire()
+            try:
+                await send_text(env, "更新IP", "3105")
+            finally:
+                scheduler._run_lock.release()
+            assert texts_to(state, "zhangsan") == [REPLY_UPDATE_BUSY]
+            assert env.automation.update_calls == []
+
+    async def test_update_command_answers_fast_when_update_is_slow(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            await self._seed_apps(env, ("1000002", "股票复盘"))
+
+            class SlowDetector(FakeDetector):
+                async def detect(self):
+                    await asyncio.sleep(0.6)
+                    return await super().detect()
+
+            env.app.state.scheduler.detector = SlowDetector()
+            crypto = make_crypto()
+            params, body = build_post(crypto, text_plain_xml("更新IP", msg_id="3106"))
+            started = time.perf_counter()
+            res = await env.anon.post("/api/wecom/callback", params=params, content=body)
+            elapsed = time.perf_counter() - started
+            assert res.status_code == 200
+            assert elapsed < 0.3, f"回调响应应远快于更新耗时，实际 {elapsed:.2f}s"
+            await env.callback.wait_idle()
+            texts = texts_to(state, "zhangsan")
+            assert len(texts) == 1 and "203.0.113.5" in texts[0]
+
+    @pytest.mark.parametrize(
+        "content",
+        ["更新", "更新可信IP", "立即更新", "刷新IP", "更新ip", " 更新 IP ！", "同步可信IP"],
+    )
+    async def test_update_command_keyword_variants(self, tmp_path, mock_api, content):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            await self._seed_apps(env, ("1000002", "股票复盘"))
+            await send_text(env, content, "3107")
+            texts = texts_to(state, "zhangsan")
+            assert len(texts) == 1 and "203.0.113.5" in texts[0]
+            assert env.automation.update_calls == [("1000002", ["203.0.113.5"])]
+
+    async def test_update_command_no_enabled_apps(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            await send_text(env, "更新IP", "3108")
+            assert texts_to(state, "zhangsan") == [REPLY_UPDATE_NO_APPS]
+            assert env.automation.update_calls == []
+
+    async def test_update_command_detection_failure(self, tmp_path, mock_api):
+        from fakes import failed_detection
+
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            await self._seed_apps(env, ("1000002", "股票复盘"))
+            env.app.state.scheduler.detector.result = failed_detection()
+            await send_text(env, "更新IP", "3109")
+            text = texts_to(state, "zhangsan")[0]
+            assert "❌ 公网 IP 检测失败" in text
+            assert "检测失败" in text
+            assert env.automation.update_calls == []
+
+    async def test_update_command_without_session(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            await self._seed_apps(env, ("1000002", "股票复盘"))
+            env.automation.session.delete()
+            await send_text(env, "更新IP", "3110")
+            text = texts_to(state, "zhangsan")[0]
+            assert "尚未登录" in text
+            assert "更新IP" in text
+            assert env.automation.update_calls == []
+
+    async def test_update_command_unauthorized_sender_ignored(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin, notify_touser="alice") as env:
+            await self._seed_apps(env, ("1000002", "股票复盘"))
+            await send_text(env, "更新IP", "3111", from_user="mallory")
+            assert env.automation.update_calls == []
+            assert state.messages == []
+
+    async def test_update_command_scheduler_missing_replies_error(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with callback_env(tmp_path, origin) as env:
+            env.callback.scheduler = None
+            await send_text(env, "更新IP", "3112")
+            assert texts_to(state, "zhangsan") == [REPLY_UPDATE_FAILED]
+
     # ---------- 验证码 # 格式与兜底 ----------
     @pytest.mark.parametrize("content", ["123456", "123456?", "1234"])
     async def test_bare_digits_when_waiting_captcha_reply_hash_hint(self, tmp_path, mock_api, content):
@@ -1325,9 +1529,14 @@ class TestCallbackCommands:
             await send_text(env, "今天天气怎么样呀", "4005")
             texts = texts_to(state, "zhangsan")
             assert texts == [REPLY_UNKNOWN]
-            for expected in ("小的不太明白", "「登录」", "「查看IP」", "#123456"):
+            for expected in ("小的不太明白", "「登录」", "「查看IP」", "「更新IP」", "#123456"):
                 assert expected in REPLY_UNKNOWN
-            assert "🤖" in REPLY_UNKNOWN and "🔐" in REPLY_UNKNOWN and "🌐" in REPLY_UNKNOWN
+            assert (
+                "🤖" in REPLY_UNKNOWN
+                and "🔐" in REPLY_UNKNOWN
+                and "🌐" in REPLY_UNKNOWN
+                and "🔄" in REPLY_UNKNOWN
+            )
             assert captcha_calls(env.login) == []
             assert env.automation.keepalive_calls == 0
 

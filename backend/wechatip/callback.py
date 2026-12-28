@@ -8,10 +8,14 @@
   （复用 NotifyCoordinator 的推送与二维码过期重发逻辑；有频控，不刷屏/不重复生成）。
 - ``IP`` / ``查看IP`` / ``当前IP`` / ``我的IP`` / ``IP地址`` 等：
   回复当前公网 IP、上次检测时间、是否已同步（与 last_synced_ip 比较）及启用应用概况。
+- ``更新IP`` / ``更新`` / ``更新可信IP`` / ``立即更新`` / ``刷新IP`` / ``更新ip`` 等：
+  立即检测公网 IP 并对所有已启用应用执行可信 IP 更新（等效网页「立即更新可信 IP」；
+  与定时任务共用互斥锁，忙时回复「正在更新中，请稍候」）。完成后把结果回复给发消息的
+  用户（当前 IP、已更新/已是最新应用、失败项及原因）；IP 与上次一致也会逐应用检查并回复。
 - ``#123456``（必须带 # 前缀；兼容全角 ＃、``# 123456``、``#123456?``）：
   仅当登录状态机处于 ``need_captcha`` 时提交给共享的 LoginManager；
   等待验证码时发送不带 # 的数字会提示加上 #；不在等待验证码时发送 # 验证码会友好提示无需验证码。
-- 其它文本：回复带 emoji 的引导（登录 / 查看IP / #验证码）。
+- 其它文本：回复带 emoji 的引导（登录 / 查看IP / 更新IP / #验证码）。
 
 流程（POST）：
 1. 从外层 XML 取 ``<Encrypt>`` → 验签（sha1 常量时间比较）→ AES-256-CBC 解密（校验 receiveid=corpid）；
@@ -39,7 +43,8 @@ from fastapi.responses import PlainTextResponse
 from .db import Database
 from .login import LoginFlowError
 from .notify import NotifyCoordinator, NotifyError
-from .wecom import scrub_message
+from .scheduler import BusyError
+from .wecom import is_user_config_failure, scrub_message
 from .wecom_crypto import (
     ERR_ILLEGAL_AES_KEY,
     ERR_PARSE_XML,
@@ -95,11 +100,18 @@ REPLY_IP_EMPTY = (
     "🕒 上次检测：尚未检测\n"
     "💡 请稍等定时检测，或打开 WeChatIP 网页查看～"
 )
+REPLY_UPDATE_BUSY = "⏳ 正在更新中，请稍候～"
+REPLY_UPDATE_NO_APPS = (
+    "📦 还没有启用任何应用，无法更新可信 IP。\n"
+    "💡 请先在 WeChatIP 网页添加并启用应用～"
+)
+REPLY_UPDATE_FAILED = "⚠️ 更新可信 IP 时出错，请稍后再试或打开 WeChatIP 网页查看～"
 REPLY_UNKNOWN = (
     "🤖 小的不太明白您的意思呢～\n"
     "您可以发送下面的指令试试：\n"
     "🔐 「登录」— 检查登录状态 / 重新登录\n"
     "🌐 「查看IP」— 查看当前公网 IP 与同步情况\n"
+    "🔄 「更新IP」— 立即检测公网 IP 并更新所有应用的可信 IP\n"
     "#️⃣ 登录短信验证码请发送「#123456」这种格式哦"
 )
 
@@ -113,6 +125,33 @@ LOGIN_COMMANDS = {
     "登录状态",
     "检查登录状态",
     "查看登录状态",
+}
+UPDATE_IP_COMMANDS = {
+    "更新",
+    "更新ip",
+    "更新可信ip",
+    "更新可信ip地址",
+    "更新ip地址",
+    "更新一下",
+    "更新一下ip",
+    "立即更新",
+    "立即更新ip",
+    "立即更新可信ip",
+    "立即刷新ip",
+    "刷新",
+    "刷新ip",
+    "刷新可信ip",
+    "同步ip",
+    "同步可信ip",
+    "重新更新",
+    "重新更新ip",
+    "强制更新",
+    "强制更新ip",
+    "update",
+    "updateip",
+    "refresh",
+    "refreship",
+    "syncip",
 }
 IP_COMMANDS = {
     "ip",
@@ -175,12 +214,19 @@ def normalize_command_text(content: str) -> str:
 
 
 def classify_command(content: str) -> str | None:
-    """识别文本命令：返回 "login" / "ip" / None（未知文本）。"""
+    """识别文本命令：返回 "login" / "update_ip" / "ip" / None（未知文本）。"""
     norm = normalize_command_text(content)
     if not norm:
         return None
     if norm in LOGIN_COMMANDS or ("登录" in norm and len(norm) <= 8):
         return "login"
+    # 更新命令必须排在 IP 命令之前（「更新ip」包含 "ip"）
+    if norm in UPDATE_IP_COMMANDS or (
+        any(key in norm for key in ("更新", "刷新", "同步"))
+        and any(key in norm for key in ("ip", "可信"))
+        and len(norm) <= 10
+    ):
+        return "update_ip"
     if norm in IP_COMMANDS or ("ip" in norm and len(norm) <= 8):
         return "ip"
     return None
@@ -481,6 +527,9 @@ class WeComCallbackService:
         if command == "login":
             await self._handle_login_command(from_user)
             return
+        if command == "update_ip":
+            await self._handle_update_command(from_user)
+            return
         if command == "ip":
             await self._send_reply(from_user, self.build_ip_status_text())
             return
@@ -547,6 +596,108 @@ class WeComCallbackService:
                 await self._send_reply(from_user, REPLY_LOGIN_QR_SENDING)
         finally:
             self._login_inflight = False
+
+    # ---------- 「更新IP」命令 ----------
+    async def _handle_update_command(self, from_user: str) -> None:
+        """立即检测公网 IP 并更新所有启用应用（等效网页「立即更新可信 IP」）。"""
+        if self.scheduler is None:
+            await self._send_reply(from_user, REPLY_UPDATE_FAILED)
+            return
+        if self.scheduler.busy:
+            logger.info("企业微信回调「更新IP」命令：已有任务在执行，回复稍候")
+            await self._send_reply(from_user, REPLY_UPDATE_BUSY)
+            return
+        self.db.add_event(
+            "info", "update", "企业微信回调收到「更新IP」命令，开始检测并更新可信 IP", ts=self.now()
+        )
+        try:
+            result = await self.scheduler.run_update_all()
+        except BusyError:
+            await self._send_reply(from_user, REPLY_UPDATE_BUSY)
+            return
+        except Exception as exc:  # noqa: BLE001 - 后台任务异常只回复错误，不影响回调 200
+            detail = scrub_for_log(str(exc), 140)
+            logger.warning("企业微信回调「更新IP」命令执行异常：%s", detail)
+            self.db.add_event(
+                "warning", "update", "企业微信「更新IP」命令执行异常：" + detail, ts=self.now()
+            )
+            await self._send_reply(from_user, REPLY_UPDATE_FAILED)
+            return
+        text = self.build_update_result_text(result)
+        await self._send_reply(from_user, text)
+        results = [r for r in (result.get("results") or []) if isinstance(r, dict)]
+        ok_n = sum(1 for r in results if r.get("ok"))
+        fail_n = len(results) - ok_n
+        ip = str(result.get("ip_text") or "未知")
+        self.db.add_event(
+            "success" if result.get("ok") else "warning",
+            "update",
+            f"企业微信「更新IP」命令完成：当前 IP {ip}，已检查 {len(results)} 个应用"
+            f"（成功 {ok_n} / 失败 {fail_n}）",
+            ts=self.now(),
+        )
+
+    def build_update_result_text(self, result: dict[str, Any]) -> str:
+        """把一次「更新IP」的结果整理成发回给用户的简要文本（含 IP 一致、已更新、已是最新、失败）。"""
+        ip = str(result.get("ip_text") or "").strip()
+        if not ip:
+            reason = scrub_message(str(result.get("message") or "公网 IP 检测失败"), 140)
+            return f"❌ 公网 IP 检测失败，未能更新可信 IP\n📝 {reason}\n💡 请稍后再发送「更新IP」试试～"
+
+        message = scrub_message(str(result.get("message") or ""), 140)
+        results = [r for r in (result.get("results") or []) if isinstance(r, dict)]
+        session_expired = bool(result.get("session_expired"))
+        if not results:
+            if "没有已启用" in message:
+                return REPLY_UPDATE_NO_APPS
+            if session_expired or "登录" in message:
+                return f"⚠️ {message or '登录已失效，请重新扫码登录'}\n💡 登录恢复后再发送「更新IP」试试～"
+            return f"⚠️ 未能更新可信 IP：{message or '未知原因'}"
+
+        previous_ip = str(result.get("previous_ip") or "").strip()
+        changed = bool(result.get("changed"))
+        lines: list[str] = []
+        if changed:
+            lines.append(f"🌐 公网 IP 已变化：{previous_ip or '未记录'} → {ip}")
+        else:
+            lines.append(f"🌐 当前公网 IP：{ip}（与上次一致）")
+
+        updated: list[str] = []
+        latest: list[str] = []
+        failed: list[str] = []
+        need_config: list[str] = []
+        for item in results:
+            app_id = str(item.get("app_id") or "")
+            app = self.db.get_app(app_id) if app_id else None
+            name = (app.name or "").strip() if app is not None else ""
+            label = f"{name}（{app_id}）" if name else app_id
+            if item.get("ok"):
+                if item.get("changed"):
+                    updated.append(label)
+                else:
+                    latest.append(label)
+                continue
+            reason = scrub_message(str(item.get("message") or "更新失败"), 90)
+            failed.append(f"{label}：{reason}")
+            if is_user_config_failure(item.get("category")):
+                need_config.append(label)
+
+        if updated:
+            lines.append("✅ 已更新：" + "、".join(updated))
+        if not changed and not updated and not failed and not session_expired:
+            lines.append(f"✅ 已检查 {len(results)} 个应用，可信 IP 均为最新")
+        elif latest:
+            lines.append("✅ 已是最新：" + "、".join(latest))
+        if failed:
+            lines.append("❌ 失败：" + "；".join(failed))
+        if need_config:
+            lines.append(
+                "🛠 请在管理后台为 " + "、".join(need_config) + " 的「接收消息 → 设置 API 接收」"
+                "填写 URL / Token / EncodingAESKey，配好后再发送「更新IP」"
+            )
+        if session_expired:
+            lines.append("⚠️ 登录已失效，剩余应用未更新，请重新扫码登录")
+        return "\n".join(lines)
 
     # ---------- 「IP」命令 ----------
     def build_ip_status_text(self) -> str:

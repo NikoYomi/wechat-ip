@@ -21,7 +21,13 @@ from .event_cleanup import (
     validate_event_cleanup_patch,
 )
 from .ip_service import IpDetection, IpDetector, ips_changed
-from .wecom import SessionCheckInconclusive, SessionExpiredError, UpdateResult, scrub_message
+from .wecom import (
+    SessionCheckInconclusive,
+    SessionExpiredError,
+    UpdateResult,
+    classify_update_failure,
+    scrub_message,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +84,8 @@ class Scheduler:
         self.on_session_invalid: Callable[[], Any] | None = None
         # IP 变化且更新流程结束后的回调（通知模块据此推送「IP 已变化并更新完成」）
         self.on_ip_updated: Callable[[dict[str, Any]], Any] | None = None
+        # 更新结束后任一应用以「需要用户手动配置」类原因失败时的回调（通知模块推送配置提醒）
+        self.on_user_config_required: Callable[[list[dict[str, Any]]], Any] | None = None
 
         self.ip_check_interval = settings.ip_check_interval
         self.keepalive_interval = settings.keepalive_interval
@@ -328,6 +336,21 @@ class Scheduler:
         except Exception as exc:  # noqa: BLE001
             logger.warning("IP 更新通知回调异常: %s", scrub_message(str(exc), 150))
 
+    async def _fire_user_config_required(self, results: list[dict[str, Any]]) -> None:
+        """把更新结果交给通知模块：对「需要用户配置」类失败按应用+类别节流推送提醒。
+
+        每轮都回调（即使没有这类失败），通知模块据此在成功/原因变化后重置节流标记。
+        """
+        hook = self.on_user_config_required
+        if hook is None or not results:
+            return
+        try:
+            result = hook([dict(r) for r in results])
+            if inspect.isawaitable(result):
+                await result
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("配置提醒通知回调异常: %s", scrub_message(str(exc), 150))
+
     async def _notify_ip_update_if_needed(
         self, *, changed: bool, previous_ip: str, ip_text: str, results: list[dict]
     ) -> None:
@@ -470,7 +493,15 @@ class Scheduler:
             self.db.set_kv("last_update_at", ts)
             self.db.set_kv("last_update_ok", False)
             self.db.add_event("warning", "update", msg, ts=ts)
-            return {"ok": False, "message": msg, "results": [], "session_expired": False}
+            return {
+                "ok": False,
+                "message": msg,
+                "results": [],
+                "session_expired": False,
+                "ip_text": ip_text,
+                "previous_ip": previous_ip,
+                "changed": changed,
+            }
 
         if self.db.get_kv("session_status") == "expired":
             # 已确认登录失效：不必再启动浏览器，等用户重新扫码后自动恢复
@@ -480,6 +511,9 @@ class Scheduler:
                 "message": "登录已失效，请重新扫码登录",
                 "results": [],
                 "session_expired": True,
+                "ip_text": ip_text,
+                "previous_ip": previous_ip,
+                "changed": changed,
             }
 
         if self.automation.session.load() is None:
@@ -493,7 +527,15 @@ class Scheduler:
             self.db.set_kv("last_update_at", ts)
             self.db.set_kv("last_update_ok", False)
             await self._fire_session_invalid()
-            return {"ok": False, "message": msg, "results": [], "session_expired": False}
+            return {
+                "ok": False,
+                "message": msg,
+                "results": [],
+                "session_expired": False,
+                "ip_text": ip_text,
+                "previous_ip": previous_ip,
+                "changed": changed,
+            }
 
         results: list[dict] = []
         session_expired = False
@@ -510,14 +552,27 @@ class Scheduler:
                 self.db.add_event(
                     "error", "update", f"应用 {app.app_id} 更新失败：{abort_message}", ts=ts
                 )
-                results.append({"app_id": app.app_id, "ok": False, "message": abort_message})
+                results.append(
+                    {"app_id": app.app_id, "ok": False, "message": abort_message, "changed": False, "category": ""}
+                )
                 await self._fire_session_invalid()
                 break
             except Exception as exc:  # noqa: BLE001 - 单个应用的意外错误不拖垮整轮
-                res = UpdateResult(False, "更新异常：" + scrub_message(str(exc), 200))
+                detail = "更新异常：" + scrub_message(str(exc), 200)
+                res = UpdateResult(
+                    False, detail, category=classify_update_failure(detail)
+                )
             ts = self.now()
             self.db.record_app_result(app.app_id, res.ok, res.message, ts=ts)
-            results.append({"app_id": app.app_id, "ok": res.ok, "message": res.message})
+            results.append(
+                {
+                    "app_id": app.app_id,
+                    "ok": res.ok,
+                    "message": res.message,
+                    "changed": bool(res.changed),
+                    "category": res.category,
+                }
+            )
             if res.ok:
                 self.db.add_event(
                     "success", "update", f"应用 {app.app_id}：{res.message}", ts=ts
@@ -553,11 +608,15 @@ class Scheduler:
             ip_text=ip_text,
             results=results,
         )
+        await self._fire_user_config_required(results)
         return {
             "ok": all_ok,
             "message": msg,
             "results": results,
             "session_expired": session_expired,
+            "ip_text": ip_text,
+            "previous_ip": previous_ip,
+            "changed": changed,
         }
 
     async def check_session_for_command(self) -> dict[str, Any]:

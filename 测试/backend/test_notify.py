@@ -20,6 +20,7 @@ from wechatip.db import Database
 from wechatip.notify import (
     LOGOUT_SUPPRESS_KV_KEY,
     NOTIFY_KV_KEY,
+    NOTIFY_USER_CONFIG_MARKER_KV_KEY,
     NotifyConfig,
     NotifyCoordinator,
     NotifyError,
@@ -29,7 +30,7 @@ from wechatip.notify import (
     public_notify_settings,
 )
 from wechatip.session import SessionStore
-from wechatip.wecom import UpdateResult
+from wechatip.wecom import FAILURE_NEED_RECEIVE_CONFIG, UpdateResult
 
 pytestmark = pytest.mark.asyncio
 
@@ -1162,3 +1163,212 @@ class TestIpUpdateNotify:
                 {"WECHATIP_DATA_DIR": str(tmp_path / "d3"), "WECHATIP_NOTIFY_ON_IP_UPDATE": "maybe"}
             )
         assert "WECHATIP_NOTIFY_ON_IP_UPDATE" in str(exc_info.value)
+
+
+# ============================ 「需要用户手动配置」失败提醒（0.1.12） ============================
+
+
+class TestUserConfigRequiredNotify:
+    pytestmark = pytest.mark.asyncio
+
+    REASON = (
+        "保存后配置弹窗未关闭（等待 20 秒）：提示=点击确定后未发出任何保存请求："
+        "请先在管理后台为该应用配置「接收消息 → 设置 API 接收」（URL / Token / EncodingAESKey）"
+    )
+
+    async def _settle(self, env) -> None:
+        await asyncio.sleep(0.05)
+        while env.app.state.scheduler.busy:
+            await asyncio.sleep(0.01)
+
+    async def test_notifies_once_per_app_with_reason_and_instructions(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with await ip_notify_env(tmp_path, origin) as env:
+            await wait_startup_keepalive(env)
+            await env.client.post("/api/apps", json={"input": "1000002"})
+            env.db.set_app_name("1000002", "股票复盘")
+            env.automation.results["1000002"] = UpdateResult(
+                False, self.REASON, category=FAILURE_NEED_RECEIVE_CONFIG
+            )
+            res = await env.app.state.scheduler.run_update_all()
+            assert res["ok"] is False
+            await eventually(lambda: len(state.texts()) == 1, message="配置提醒通知")
+
+            msg = state.texts()[0]
+            assert "⚠️ WeChatIP 可信 IP 更新失败，需要你手动配置" in msg
+            assert "📱 应用：股票复盘（1000002）" in msg
+            assert "❌ 原因：" in msg and "设置 API 接收" in msg
+            assert "URL / Token / EncodingAESKey" in msg
+            assert "「立即更新可信 IP」" in msg and "「更新IP」" in msg
+            assert state.messages[0]["touser"] == "@all"
+            assert state.messages[0]["msgtype"] == "text"
+            assert env.db.get_kv(NOTIFY_USER_CONFIG_MARKER_KV_KEY) == {
+                "1000002": FAILURE_NEED_RECEIVE_CONFIG
+            }
+            await eventually(
+                lambda: any("已推送可信 IP 配置提醒" in m for m in event_messages(env.db)),
+                message="配置提醒事件",
+            )
+            joined = "\n".join(event_messages(env.db))
+            assert SECRET not in joined
+
+            # 同一应用同一类别再次失败：不重复通知
+            res2 = await env.app.state.scheduler.run_update_all()
+            assert res2["ok"] is False
+            await asyncio.sleep(0.15)
+            assert len(state.texts()) == 1
+
+    async def test_reset_after_success_then_notifies_again(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with await ip_notify_env(tmp_path, origin) as env:
+            await wait_startup_keepalive(env)
+            await env.client.post("/api/apps", json={"input": "1000002"})
+            env.automation.results["1000002"] = UpdateResult(
+                False, self.REASON, category=FAILURE_NEED_RECEIVE_CONFIG
+            )
+            await env.app.state.scheduler.run_update_all()
+            await eventually(lambda: len(state.texts()) == 1, message="首次配置提醒")
+
+            # 成功后重置该应用的节流标记
+            env.automation.results["1000002"] = UpdateResult(True, "可信 IP 已更新：203.0.113.5", changed=True)
+            await env.app.state.scheduler.run_update_all()
+            assert env.db.get_kv(NOTIFY_USER_CONFIG_MARKER_KV_KEY) == {}
+            await asyncio.sleep(0.1)
+            assert len(state.texts()) == 1
+
+            # 再次出现同类失败：重新通知一次
+            env.automation.results["1000002"] = UpdateResult(
+                False, self.REASON, category=FAILURE_NEED_RECEIVE_CONFIG
+            )
+            await env.app.state.scheduler.run_update_all()
+            await eventually(lambda: len(state.texts()) == 2, message="重置后再次提醒")
+
+    async def test_reset_when_failure_reason_changes(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with await ip_notify_env(tmp_path, origin) as env:
+            await wait_startup_keepalive(env)
+            await env.client.post("/api/apps", json={"input": "1000002"})
+            env.automation.results["1000002"] = UpdateResult(
+                False, self.REASON, category=FAILURE_NEED_RECEIVE_CONFIG
+            )
+            await env.app.state.scheduler.run_update_all()
+            await eventually(lambda: len(state.texts()) == 1, message="首次配置提醒")
+
+            # 失败原因变为普通失败（不再是「需要用户配置」）：重置标记、不推送
+            env.automation.results["1000002"] = UpdateResult(False, "保存接口返回 errcode 500")
+            await env.app.state.scheduler.run_update_all()
+            await asyncio.sleep(0.1)
+            assert env.db.get_kv(NOTIFY_USER_CONFIG_MARKER_KV_KEY) == {}
+            assert len(state.texts()) == 1
+
+            # 之后再次出现需要配置的失败 → 重新通知
+            env.automation.results["1000002"] = UpdateResult(
+                False, self.REASON, category=FAILURE_NEED_RECEIVE_CONFIG
+            )
+            await env.app.state.scheduler.run_update_all()
+            await eventually(lambda: len(state.texts()) == 2, message="原因恢复后重新提醒")
+
+    async def test_multiple_apps_notified_once_each(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with await ip_notify_env(tmp_path, origin) as env:
+            await wait_startup_keepalive(env)
+            await env.client.post("/api/apps", json={"input": "1000002"})
+            await env.client.post("/api/apps", json={"input": "2000003"})
+            env.db.set_app_name("1000002", "股票复盘")
+            env.db.set_app_name("2000003", "消息助手")
+            for app_id in ("1000002", "2000003"):
+                env.automation.results[app_id] = UpdateResult(
+                    False, self.REASON, category=FAILURE_NEED_RECEIVE_CONFIG
+                )
+            await env.app.state.scheduler.run_update_all()
+            await eventually(lambda: len(state.texts()) == 1, message="多应用配置提醒")
+            msg = state.texts()[0]
+            assert "股票复盘（1000002）" in msg and "消息助手（2000003）" in msg
+            assert env.db.get_kv(NOTIFY_USER_CONFIG_MARKER_KV_KEY) == {
+                "1000002": FAILURE_NEED_RECEIVE_CONFIG,
+                "2000003": FAILURE_NEED_RECEIVE_CONFIG,
+            }
+            # 新增另一个应用失败时只提醒新应用
+            await env.client.post("/api/apps", json={"input": "3000004"})
+            env.automation.results["3000004"] = UpdateResult(
+                False, self.REASON, category=FAILURE_NEED_RECEIVE_CONFIG
+            )
+            await env.app.state.scheduler.run_update_all()
+            await eventually(lambda: len(state.texts()) == 2, message="新增应用单独提醒")
+            second = state.texts()[1]
+            assert "3000004" in second
+            assert "1000002" not in second and "2000003" not in second
+
+    async def test_auto_ip_check_update_also_notifies(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with await ip_notify_env(tmp_path, origin) as env:
+            await wait_startup_keepalive(env)
+            await env.client.post("/api/apps", json={"input": "1000002"})
+            env.db.set_kv("last_ip", "198.51.100.7")
+            env.db.set_kv("last_synced_ip", "198.51.100.7")
+            env.detector.result = ok_detection("203.0.113.5")
+            env.automation.results["1000002"] = UpdateResult(
+                False, self.REASON, category=FAILURE_NEED_RECEIVE_CONFIG
+            )
+            res = await env.app.state.scheduler.run_ip_check()
+            assert res["ok"] is False
+            await eventually(lambda: len(state.texts()) == 1, message="自动更新失败提醒")
+            assert "需要你手动配置" in state.texts()[0]
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"notify_enabled": False},
+            {"notify_secret": ""},  # 配置不完整
+            {"notify_on_ip_update": False},
+        ],
+    )
+    async def test_disabled_unconfigured_or_switch_off_sends_nothing(
+        self, tmp_path, mock_api, overrides
+    ):
+        state, origin = mock_api
+        async with await ip_notify_env(tmp_path, origin, **overrides) as env:
+            await self._settle(env)
+            await env.client.post("/api/apps", json={"input": "1000002"})
+            env.automation.results["1000002"] = UpdateResult(
+                False, self.REASON, category=FAILURE_NEED_RECEIVE_CONFIG
+            )
+            await env.app.state.scheduler.run_update_all()
+            await asyncio.sleep(0.15)
+            assert state.texts() == []
+            assert env.db.get_kv(NOTIFY_USER_CONFIG_MARKER_KV_KEY) is None
+            # 打开后下一轮仍可正常提醒
+            if overrides.get("notify_enabled") is False:
+                await env.client.patch("/api/settings", json={"notify": {"enabled": True}})
+            if overrides.get("notify_on_ip_update") is False:
+                await env.client.patch(
+                    "/api/settings", json={"notify": {"notify_on_ip_update": True}}
+                )
+            if overrides.get("notify_secret") == "":
+                await env.client.patch(
+                    "/api/settings", json={"notify": {"secret": SECRET}}
+                )
+            await env.app.state.scheduler.run_update_all()
+            await eventually(lambda: len(state.texts()) == 1, message="开启后提醒")
+
+    async def test_send_failure_records_event_and_marks_notified(self, tmp_path, mock_api):
+        state, origin = mock_api
+        async with await ip_notify_env(tmp_path, origin) as env:
+            await wait_startup_keepalive(env)
+            await env.client.post("/api/apps", json={"input": "1000002"})
+            state.send_error = (60020, "not allow to access from your ip")
+            env.automation.results["1000002"] = UpdateResult(
+                False, self.REASON, category=FAILURE_NEED_RECEIVE_CONFIG
+            )
+            await env.app.state.scheduler.run_update_all()
+            await eventually(
+                lambda: any("可信 IP 配置提醒发送失败" in m for m in event_messages(env.db)),
+                message="配置提醒发送失败事件",
+            )
+            assert state.texts() == []
+            # 已记标记：同轮失败不会每轮重复发送刷事件
+            assert env.db.get_kv(NOTIFY_USER_CONFIG_MARKER_KV_KEY) == {
+                "1000002": FAILURE_NEED_RECEIVE_CONFIG
+            }
+            joined = "\n".join(event_messages(env.db))
+            assert SECRET not in joined

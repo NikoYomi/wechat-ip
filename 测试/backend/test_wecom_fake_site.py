@@ -565,6 +565,8 @@ class TestUpdateAppRobustness:
             assert "URL / Token / EncodingAESKey" in msg
             assert "接收消息=" in msg and "设置API接收" in msg
             assert "页面提示=" in msg and "接收消息未配置" in msg
+            assert result.category == "need_receive_config"
+            assert result.needs_user_config is True
 
     async def test_retry_click_triggers_save(self, tmp_path):
         """首次点击确定没发请求：探测阶段再次点击确定后触发保存并成功。"""

@@ -109,6 +109,7 @@ def create_app(
         )
         scheduler.on_session_invalid = notify.handle_session_invalid
         scheduler.on_ip_updated = notify.handle_ip_updated
+        scheduler.on_user_config_required = notify.handle_user_config_required
         app_names = AppNameService(
             db,
             session,

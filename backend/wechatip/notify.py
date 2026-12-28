@@ -23,7 +23,7 @@ from typing import Any
 from .config import Settings
 from .db import Database
 from .session import SessionStore
-from .wecom import scrub_message
+from .wecom import is_user_config_failure, scrub_message
 from .wecom_crypto import validate_callback_aes_key, validate_callback_token
 
 logger = logging.getLogger(__name__)
@@ -33,6 +33,8 @@ NOTIFY_KV_KEY = "notify_settings"
 SITE_HINT_KV_KEY = "site_origin_hint"
 LOGOUT_SUPPRESS_KV_KEY = "notify_logout_suppressed"
 NOTIFY_IP_MARKER_KV_KEY = "notify_last_ip_notified"
+# 「需要用户手动配置」类失败提醒的节流标记：{app_id: category}（同一应用同一类别只通知一次）
+NOTIFY_USER_CONFIG_MARKER_KV_KEY = "notify_user_config_notified"
 
 # access_token 无效 / 过期：清掉缓存并重试一次
 _TOKEN_INVALID_ERRCODES = (40014, 42001)
@@ -767,6 +769,95 @@ class NotifyCoordinator:
             "info",
             "update",
             f"已推送公网 IP 变更通知：{payload.get('old_ip') or '未记录'} → {new_ip}",
+            ts=self.now(),
+        )
+        return True
+
+    def format_user_config_required_text(self, items: list[dict[str, Any]]) -> str:
+        """保存可信 IP 因「需要用户手动配置」失败时的提醒文案（应用名称/ID + 原因 + 处理步骤）。"""
+        lines = ["⚠️ WeChatIP 可信 IP 更新失败，需要你手动配置"]
+        for item in items:
+            app_id = str(item.get("app_id") or "")
+            app = self.db.get_app(app_id) if app_id else None
+            name = (app.name or "").strip() if app is not None else ""
+            label = f"{name}（{app_id}）" if name else app_id
+            reason = scrub_message(str(item.get("message") or "需要到企业微信管理后台手动配置"), 100)
+            lines.append(f"📱 应用：{label}")
+            lines.append(f"❌ 原因：{reason}")
+        lines.append(
+            "🛠 请在企业微信管理后台进入该应用 →「接收消息」→「设置 API 接收」，"
+            "填写 URL / Token / EncodingAESKey 并保存"
+        )
+        lines.append(
+            "✅ 配好后：在 WeChatIP 网页点「立即更新可信 IP」，或直接在企业微信里发送「更新IP」"
+        )
+        return "\n".join(lines)
+
+    def _load_user_config_marker(self) -> dict[str, str]:
+        raw = self.db.get_kv(NOTIFY_USER_CONFIG_MARKER_KV_KEY)
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k): str(v) for k, v in raw.items() if k and v}
+
+    async def handle_user_config_required(self, results: list[dict[str, Any]]) -> bool:
+        """Scheduler 钩子：更新结果里出现「需要用户手动配置」类失败时推送一次配置提醒。
+
+        - 发送条件：通知已启用且配置完整、notify_on_ip_update 开启；
+        - 节流：同一应用同一类别只通知一次（标记存 kv）；某应用成功或失败类别变化（原因消失）
+          时重置该应用的标记；
+        - 发送失败只记事件（先记标记，避免每轮重复尝试刷屏）。
+        """
+        items = [r for r in (results or []) if isinstance(r, dict)]
+        marker = self._load_user_config_marker()
+        before = dict(marker)
+
+        current_ids = {app.app_id for app in self.db.list_apps()}
+        for app_id in list(marker):
+            if app_id not in current_ids:  # 应用已删除：清理陈旧标记
+                marker.pop(app_id, None)
+
+        pending: list[dict[str, Any]] = []
+        for item in items:
+            app_id = str(item.get("app_id") or "")
+            if not app_id:
+                continue
+            category = str(item.get("category") or "")
+            if item.get("ok") or not is_user_config_failure(category):
+                # 成功或失败原因不再是「需要用户配置」：重置该应用的节流标记
+                marker.pop(app_id, None)
+                continue
+            if marker.get(app_id) == category:
+                continue
+            pending.append(item)
+
+        if not pending:
+            if marker != before:
+                self.db.set_kv(NOTIFY_USER_CONFIG_MARKER_KV_KEY, marker)
+            return False
+
+        cfg = self.config()
+        if not (cfg.enabled and cfg.configured and cfg.notify_on_ip_update):
+            if marker != before:
+                self.db.set_kv(NOTIFY_USER_CONFIG_MARKER_KV_KEY, marker)
+            return False
+
+        # 先记标记再发送：同一应用同一类别只尝试通知一次，避免并发/重试导致重复消息
+        for item in pending:
+            marker[str(item["app_id"])] = str(item.get("category") or "")
+        self.db.set_kv(NOTIFY_USER_CONFIG_MARKER_KV_KEY, marker)
+        text = self.format_user_config_required_text(pending)
+        try:
+            await self.notifier.send_text(cfg, text)
+        except NotifyError as exc:
+            self.db.add_event(
+                "warning", "update", f"可信 IP 配置提醒发送失败：{exc}", ts=self.now()
+            )
+            return False
+        app_ids = "、".join(str(item.get("app_id") or "") for item in pending)
+        self.db.add_event(
+            "info",
+            "update",
+            f"已推送可信 IP 配置提醒（需要手动配置）：{app_ids}",
             ts=self.now(),
         )
         return True

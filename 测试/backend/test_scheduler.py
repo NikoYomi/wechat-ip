@@ -414,3 +414,88 @@ class TestLoops:
             assert env.scheduler.is_running is True
         finally:
             await env.scheduler.stop()
+
+
+class TestUserConfigFailureCategory:
+    async def test_result_includes_ip_fields_category_and_changed(self, tmp_path):
+        from wechatip.wecom import FAILURE_NEED_RECEIVE_CONFIG
+
+        env = make_scheduler(tmp_path)
+        env.automation.results["1000002"] = UpdateResult(
+            False,
+            "保存后配置弹窗未关闭：请先配置「接收消息 → 设置 API 接收」",
+            category=FAILURE_NEED_RECEIVE_CONFIG,
+        )
+        result = await env.scheduler.run_update_all()
+        assert result["ip_text"] == "203.0.113.5"
+        assert result["previous_ip"] == ""
+        assert result["changed"] is True
+        item = result["results"][0]
+        assert item["app_id"] == "1000002"
+        assert item["ok"] is False
+        assert item["changed"] is False
+        assert item["category"] == FAILURE_NEED_RECEIVE_CONFIG
+
+    async def test_hook_called_every_round_with_results(self, tmp_path):
+        from wechatip.wecom import FAILURE_NEED_RECEIVE_CONFIG
+
+        env = make_scheduler(tmp_path)
+        seen: list[list[dict]] = []
+
+        async def hook(results) -> None:
+            seen.append(results)
+
+        env.scheduler.on_user_config_required = hook
+        env.automation.results["1000002"] = UpdateResult(
+            False, "失败", category=FAILURE_NEED_RECEIVE_CONFIG
+        )
+        await env.scheduler.run_update_all()
+        assert len(seen) == 1
+        assert seen[0][0]["app_id"] == "1000002"
+        assert seen[0][0]["category"] == FAILURE_NEED_RECEIVE_CONFIG
+        # 成功后也会回调（通知模块据此重置节流标记）
+        env.automation.results.pop("1000002")
+        await env.scheduler.run_update_all()
+        assert len(seen) == 2 and seen[1][0]["ok"] is True
+
+    async def test_unexpected_exception_message_classified(self, tmp_path):
+        from wechatip.wecom import FAILURE_NEED_RECEIVE_CONFIG
+
+        env = make_scheduler(tmp_path)
+        env.automation.results["1000002"] = RuntimeError(
+            "页面提示：请先配置「接收消息 → 设置 API 接收」"
+        )
+        result = await env.scheduler.run_update_all()
+        assert result["results"][0]["ok"] is False
+        assert result["results"][0]["category"] == FAILURE_NEED_RECEIVE_CONFIG
+
+    async def test_hook_exception_does_not_break_update(self, tmp_path):
+        env = make_scheduler(tmp_path)
+
+        async def hook(results) -> None:
+            raise RuntimeError("hook boom")
+
+        env.scheduler.on_user_config_required = hook
+        result = await env.scheduler.run_update_all()
+        assert result["ok"] is True
+
+    async def test_classify_and_predicate(self):
+        from wechatip.wecom import (
+            FAILURE_NEED_RECEIVE_CONFIG,
+            UpdateResult,
+            classify_update_failure,
+            is_user_config_failure,
+        )
+
+        assert (
+            classify_update_failure("请先在管理后台为该应用配置「接收消息 → 设置 API 接收」")
+            == FAILURE_NEED_RECEIVE_CONFIG
+        )
+        assert classify_update_failure("页面提示：设置API接收") == FAILURE_NEED_RECEIVE_CONFIG
+        assert classify_update_failure("保存接口返回 errcode 500") == ""
+        assert is_user_config_failure(FAILURE_NEED_RECEIVE_CONFIG) is True
+        assert is_user_config_failure("") is False
+        assert is_user_config_failure(None) is False
+        assert UpdateResult(False, "x", category=FAILURE_NEED_RECEIVE_CONFIG).needs_user_config is True
+        assert UpdateResult(True, "x", category=FAILURE_NEED_RECEIVE_CONFIG).needs_user_config is False
+        assert UpdateResult(False, "x").needs_user_config is False
