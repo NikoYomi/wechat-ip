@@ -548,6 +548,24 @@ class TestUpdateAppRobustness:
             assert "iframe=0" in msg
             assert state.save_attempts == []
 
+    async def test_no_request_timeout_gives_receive_message_config_hint(self, tmp_path):
+        """新应用未配置「接收消息→设置API接收」时点确定不发请求：超时消息给出明确配置提示与页面文案。"""
+        state = mock_wecom.MockWecomState(
+            app_ips={"1000005": []}, confirm_mode="no_request", show_receive_msg=True
+        )
+        async with make_env(tmp_path, state, confirm_timeout=1.5, action_timeout=0.5) as env:
+            await do_login(env)
+            result = await env.automation.update_app("1000005", ["192.0.2.99"])
+            msg = result.message
+            assert result.ok is False
+            assert "保存后配置弹窗未关闭" in msg
+            assert "网络=未捕获到任何请求" in msg
+            assert "提示=点击确定后未发出任何保存请求" in msg
+            assert "接收消息 → 设置 API 接收" in msg
+            assert "URL / Token / EncodingAESKey" in msg
+            assert "接收消息=" in msg and "设置API接收" in msg
+            assert "页面提示=" in msg and "接收消息未配置" in msg
+
     async def test_retry_click_triggers_save(self, tmp_path):
         """首次点击确定没发请求：探测阶段再次点击确定后触发保存并成功。"""
         state = mock_wecom.MockWecomState(app_ips={"1000005": []}, confirm_mode="retry_click")

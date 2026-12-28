@@ -1546,6 +1546,9 @@ class WeComAutomation:
                 continue
             detail = await self._visible_error_text(page)
             if detail:
+                # 给同一次点击触发的请求/响应一点时间落入诊断（不改变失败判定）
+                await asyncio.sleep(0.15)
+                await self._flush_network(network_tasks)
                 return "error", detail
             await self._flush_network(network_tasks)
             failure = self._network_failure_detail(network)
@@ -1836,6 +1839,26 @@ class WeComAutomation:
             return ""
         return "检测到 " + "、".join(hits[:2])
 
+    async def _receive_message_hint(self, page: Any) -> str:
+        """检测页面是否可见「接收消息 / 设置 API 接收 / EncodingAESKey」等文案。
+
+        企业微信自建应用首次保存「企业可信IP」前需要先配置「接收消息 → 设置 API 接收」
+        （URL / Token / EncodingAESKey），否则点确定不会发出保存请求、弹窗不关闭。
+        """
+        from playwright.async_api import Error as PlaywrightError
+
+        try:
+            body = await page.locator("body").inner_text(timeout=600)
+        except PlaywrightError:
+            return ""
+        compact = " ".join(str(body).split())
+        for key in ("设置API接收", "设置 API 接收", "API接收", "API 接收", "EncodingAESKey", "接收消息"):
+            idx = compact.find(key)
+            if idx >= 0:
+                start = max(0, idx - 12)
+                return scrub_message(compact[start : idx + 44], 60)
+        return ""
+
     async def _frames_summary(self, page: Any) -> str:
         try:
             frames = list(getattr(page, "frames", []) or [])
@@ -2055,6 +2078,10 @@ class WeComAutomation:
             parts.append("弹窗文字=" + dialog_text)
         if button_texts:
             parts.append("弹窗文案=" + scrub_message("、".join(button_texts), 70))
+
+        receive_hint = await self._receive_message_hint(page)
+        if receive_hint:
+            parts.append("接收消息=" + receive_hint)
 
         dom_items = await self._dom_summary(page)
         if dom_items:
@@ -2374,11 +2401,20 @@ class WeComAutomation:
                     await self._close_dialog_quietly(page)
                     return UpdateResult(False, "保存后配置弹窗未关闭：" + detail + "；" + diag)
                 if closed_state == "timeout":
+                    hint = ""
+                    if not network:
+                        hint = (
+                            "；提示=点击确定后未发出任何保存请求：若该应用是新添加的自建应用，"
+                            "请先在管理后台为该应用配置「接收消息 → 设置 API 接收」"
+                            "（URL / Token / EncodingAESKey），未配置时企业微信不允许保存可信 IP；"
+                            "配置后再点「立即更新可信 IP」重试"
+                        )
                     return UpdateResult(
                         False,
                         "保存后配置弹窗未关闭（等待 "
                         f"{round(self._confirm_wait_seconds())} 秒，可能页面卡顿或校验拦截）："
-                        + await _diag(textarea),
+                        + await _diag(textarea)
+                        + hint,
                     )
                 if closed_state == "saved_open":
                     # 保存接口已返回成功但弹窗没关：收起弹窗并重新打开回读校验

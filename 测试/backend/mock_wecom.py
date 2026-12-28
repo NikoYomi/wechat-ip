@@ -80,6 +80,8 @@ class MockWecomState:
         native_confirm: bool = False,
         # 点击确定后出现安全验证面板（.receive_captcha_panel + .confirm_btn + 验证 iframe）
         show_captcha: bool = False,
+        # 页面显示「接收消息未配置」提示（真实新应用保存可信 IP 的前置条件）
+        show_receive_msg: bool = False,
     ) -> None:
         self.lock = threading.RLock()
         self.login_mode = login_mode
@@ -113,6 +115,7 @@ class MockWecomState:
         self.confirm_mode = confirm_mode
         self.native_confirm = native_confirm
         self.show_captcha = show_captcha
+        self.show_receive_msg = show_receive_msg
         # 从「配置」打开弹窗的次数（用于验证关闭后重新打开）
         self.dialog_open_count = 0
         self.requests: list[tuple[str, str]] = []
@@ -322,6 +325,7 @@ class MockWecomServer:
                         confirm_mode = state.confirm_mode
                         native_confirm = state.native_confirm
                         show_captcha = state.show_captcha
+                        show_receive_msg = state.show_receive_msg
                         if state.rotate_cookie_on_frame:
                             state.sessions.pop(sid, None)
                             new_sid = state._new_session()
@@ -337,6 +341,7 @@ class MockWecomServer:
                         .replace("__CONFIRM_MODE__", confirm_mode)
                         .replace("__NATIVE_CONFIRM__", "true" if native_confirm else "false")
                         .replace("__SHOW_CAPTCHA__", "true" if show_captcha else "false")
+                        .replace("__SHOW_RECEIVE_MSG__", "true" if show_receive_msg else "false")
                     )
                     return self._html(200, html, headers)
 
@@ -580,6 +585,7 @@ FRAME_PAGE_HTML = """<!doctype html>
     var confirmMode = "__CONFIRM_MODE__";
     var nativeConfirm = __NATIVE_CONFIRM__;
     var showCaptcha = __SHOW_CAPTCHA__;
+    var showReceiveMsg = __SHOW_RECEIVE_MSG__;
     function esc(s) {
       return String(s == null ? '' : s)
         .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -653,6 +659,9 @@ FRAME_PAGE_HTML = """<!doctype html>
               '</div>' +
             '</div>' +
             '<div id="ip_hint" class="' + hintClass + '" style="display:none;position:fixed;top:16px;left:16px;z-index:9999"></div>' +
+            (showReceiveMsg
+              ? '<div class="receive_msg_notice">接收消息未配置，请先设置API接收（URL / Token / EncodingAESKey）</div>'
+              : '') +
           '</div>';
         var link = root.querySelector('._mod_card_operationLink');
         var dialog = root.querySelector('.ip_config_dialog');

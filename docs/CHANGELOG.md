@@ -2,6 +2,15 @@
 
 > 当前版本以 `pyproject.toml` 的 `version` 为唯一来源；发布说明见 [GitHub Releases](https://github.com/NikoYomi/wechat-ip/releases)。
 
+## v0.1.11 更新说明
+
+- **确认根因：新自建应用需先配置「接收消息 → 设置 API 接收」才能保存可信 IP**（2026-12-28 线上实测）：首次使用的新应用若未在管理后台配置接收消息服务器（URL / Token / EncodingAESKey），在可信 IP 弹窗点击「确定」后编辑框会变为 `disabled`、不发出任何保存请求、弹窗不关闭——0.1.9/0.1.10 日志里的 `网络=未捕获到任何请求` 即由此引起。
+- **明确提示与诊断**：点击确定后没有任何请求而超时时，失败消息直接追加 `提示=点击确定后未发出任何保存请求：若该应用是新添加的自建应用，请先在管理后台为该应用配置「接收消息 → 设置 API 接收」（URL / Token / EncodingAESKey），未配置时企业微信不允许保存可信 IP；配置后再点「立即更新可信 IP」重试`；诊断新增 `接收消息=`（页面可见的「接收消息 / 设置API接收 / EncodingAESKey」附近文案前 60 字）。
+- 假站点新增「接收消息未配置」页面提示场景测试；README / 工作原理 / 排障 / 已知限制与待验证清单同步补充。
+- 版本号升至 0.1.11（`pyproject.toml` / `uv.lock` / `version.py` 默认值 / README / 测试与演示脚本同步更新）；后端 `pytest` 全部通过。
+
+---
+
 ## v0.1.10 更新说明
 
 - **查清「点击确定后没有请求」的诊断**：点击「确定」后改用 `page.on("request")` 全量记录所有请求（不再只记 XHR/fetch）——`method`、`host+path`（去掉 query）、`resource_type`、状态、`requestfailed`；同时监听 `websocket`（只记 host+path）、`context.on("page")` 新开窗口/弹窗、`page.frames` 与 `iframe` 摘要；原生 JS `confirm()/alert()` 的 type 与消息前 40 字也会记进诊断（并自动接受，不卡住、不重复）。
