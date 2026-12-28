@@ -117,6 +117,7 @@ class TestSettings:
         settings = Settings.from_env({})
         assert settings.page_timeout == 45.0
         assert settings.action_timeout == 15.0
+        assert settings.confirm_timeout == 20.0
 
     def test_auth_env_defaults(self):
         settings = Settings.from_env({})
@@ -170,11 +171,13 @@ class TestSettings:
             {
                 "WECHATIP_PAGE_TIMEOUT": "60",
                 "WECHATIP_ACTION_TIMEOUT": "20",
+                "WECHATIP_CONFIRM_TIMEOUT": "30",
                 "WECHATIP_APP_NAME_DELAY": "2.5",
             }
         )
         assert settings.page_timeout == 60.0
         assert settings.action_timeout == 20.0
+        assert settings.confirm_timeout == 30.0
         assert settings.app_name_delay == 2.5
         assert Settings.from_env({}).app_name_delay == 1.0
         for env in (
@@ -183,6 +186,9 @@ class TestSettings:
             {"WECHATIP_PAGE_TIMEOUT": "abc"},
             {"WECHATIP_ACTION_TIMEOUT": "0.5"},
             {"WECHATIP_ACTION_TIMEOUT": "9999"},
+            {"WECHATIP_CONFIRM_TIMEOUT": "1"},
+            {"WECHATIP_CONFIRM_TIMEOUT": "9999"},
+            {"WECHATIP_CONFIRM_TIMEOUT": "abc"},
             {"WECHATIP_APP_NAME_DELAY": "-1"},
             {"WECHATIP_APP_NAME_DELAY": "31"},
             {"WECHATIP_APP_NAME_DELAY": "abc"},

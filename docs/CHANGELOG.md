@@ -2,6 +2,16 @@
 
 > 当前版本以 `pyproject.toml` 的 `version` 为唯一来源；发布说明见 [GitHub Releases](https://github.com/NikoYomi/wechat-ip/releases)。
 
+## v0.1.9 更新说明
+
+- **点击「确定」后的等待与二次确认**：确认等待预算改为 `max(WECHATIP_CONFIRM_TIMEOUT（默认 20 秒，可配 3–120）, WECHATIP_ACTION_TIMEOUT)`；等待期间若出现配置弹窗之外的可见 dialog/modal（`.weui_desktop_dialog`、`[role='dialog']`、class 含 dialog/modal/popup/confirm 等）并带「确定/确认/确认修改/继续」按钮，自动点击一次（同一弹窗不重复点）。
+- **保存接口响应捕获与判定**：点击「确定」后监听页面 XHR/fetch 响应，只记录 method、host+path（去掉 query）、HTTP 状态与响应 JSON 的 `errcode`/`errmsg`（兼容 `errCode`/`result.errCode`/`ok`/`success`），绝不记录 headers、Cookie、请求体或正文。出现 errcode≠0 / `ok: false` / HTTP 5xx 立即判失败并写入消息；接口返回成功（2xx 且 errcode=0 / `ok: true`）但弹窗不关时，宽限约 2 秒后收起弹窗重新打开回读校验——IP 已生效即算成功，未生效报「回读校验失败」；一直无响应且编辑框 `disabled` 时按确认等待预算超时结束并给诊断，不会无限等。
+- **失败诊断增强**：`确定按钮=可见/不可见/未找到[/disabled]`；`写入校验=一致/不一致(期望N字/实际M字)`（点击确定前回读编辑框是否等于写入值，只记长度）；`弹窗文字=`（弹窗 inner_text 压缩空白前 200 字）；`弹窗文案=`（弹窗内可见按钮/链接文字）；`页面提示=`（可见 toast/tip/message/notice/verify/captcha 等元素文字 ~120 字）；`网络=POST host/path→状态,errcode=…,errmsg=…`；仍附 `URL=/标题=/正文=`。所有文案截断，不含 Cookie/Token/请求头/整页 HTML。
+- **假站点测试**：新增二次确认弹窗、慢保存、接口 ok 但弹窗不关（回读成功）、接口 errcode 失败、toast 提示、保存挂起超时（含诊断字段）与网络诊断脱敏等场景；`test_fails_when_dialog_stays_open` 语义调整为「接口回 ok 但未落库 → 回读校验失败」。
+- 版本号升至 0.1.9（`pyproject.toml` / `uv.lock` / `version.py` 默认值 / README / 测试与演示脚本同步更新）；README / 工作原理 / 排障 / 已知限制与待验证清单同步更新；后端 `pytest` 全部通过。
+
+---
+
 ## v0.1.8 更新说明
 
 - **可信 IP 为空/未配置的新应用更新更稳**：打开弹窗后不再只看 textarea 可见，而是等待其真正可编辑（`is_editable()`）；弹窗未出现、闪现后关闭或长时间不可编辑时自动重新点击「配置」入口再试一次。线上新加的第 5 个应用（可信 IP 为空）在 `Locator.fill` 处 10 秒超时的场景由此与写入兜底一起覆盖。

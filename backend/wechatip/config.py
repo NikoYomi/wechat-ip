@@ -169,6 +169,7 @@ class Settings:
     # 浏览器页面加载等待（秒）：弱性能 NAS（如 J1900）上企业微信 SPA 渲染很慢
     page_timeout: float = 45.0  # 打开页面 + 等待进入后台/应用页就绪的总预算（超时后重试一次）
     action_timeout: float = 15.0  # 单个页面动作（等配置入口/编辑框/保存后弹窗关闭）的等待预算
+    confirm_timeout: float = 20.0  # 点击「确定」后等待弹窗关闭/接口响应（含二次确认）的预算，至少 action_timeout
     # 应用名称自动获取：逐个打开应用详情页之间的间隔（秒，串行限速，避免弱性能 NAS 卡顿）
     app_name_delay: float = 1.0
     # 网页登录鉴权：用户名以此环境变量作为「初始用户名」（首次初始化写入数据库，之后可在页面修改）；
@@ -246,6 +247,9 @@ class Settings:
         action_timeout = _parse_float(env, "WECHATIP_ACTION_TIMEOUT", 15.0)
         if not 1.0 <= action_timeout <= 300.0:
             raise ValueError("WECHATIP_ACTION_TIMEOUT 需在 1–300 秒之间")
+        confirm_timeout = _parse_float(env, "WECHATIP_CONFIRM_TIMEOUT", 20.0)
+        if not 3.0 <= confirm_timeout <= 120.0:
+            raise ValueError("WECHATIP_CONFIRM_TIMEOUT 需在 3–120 秒之间")
         app_name_delay = _parse_float(env, "WECHATIP_APP_NAME_DELAY", 1.0)
         if not 0.0 <= app_name_delay <= 30.0:
             raise ValueError("WECHATIP_APP_NAME_DELAY 需在 0–30 秒之间")
@@ -311,6 +315,7 @@ class Settings:
             ghcr_repository=ghcr_repository,
             page_timeout=page_timeout,
             action_timeout=action_timeout,
+            confirm_timeout=confirm_timeout,
             app_name_delay=app_name_delay,
             username=username,
             initial_password=initial_password,

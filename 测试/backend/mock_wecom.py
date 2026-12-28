@@ -20,6 +20,7 @@ import json
 import re
 import secrets
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -64,6 +65,13 @@ class MockWecomState:
         # | no_confirm（不渲染确定按钮）
         dialog_mode: str = "normal",
         textarea_enable_delay_ms: float = 0.0,
+        # 点击确定后弹出二次确认弹窗（.weui_desktop_dialog，需再点其中的「确定」才真正保存）
+        secondary_confirm: bool = False,
+        # 保存接口响应延迟（毫秒），模拟 J1900 上保存很慢
+        save_delay_ms: float = 0.0,
+        # 点击确定后在页面上显示的提示文字与类名（如 weui_toast / verify_tip）
+        hint_text: str = "",
+        hint_class: str = "weui_toast",
     ) -> None:
         self.lock = threading.RLock()
         self.login_mode = login_mode
@@ -90,6 +98,10 @@ class MockWecomState:
         self.rotate_cookie_on_frame = rotate_cookie_on_frame
         self.dialog_mode = dialog_mode
         self.textarea_enable_delay_ms = textarea_enable_delay_ms
+        self.secondary_confirm = secondary_confirm
+        self.save_delay_ms = save_delay_ms
+        self.hint_text = hint_text
+        self.hint_class = hint_class
         # 从「配置」打开弹窗的次数（用于验证关闭后重新打开）
         self.dialog_open_count = 0
         self.requests: list[tuple[str, str]] = []
@@ -165,7 +177,10 @@ class MockWecomServer:
                 for key, value in (headers or {}).items():
                     self.send_header(key, value)
                 self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.wfile.write(body)
+                except OSError:
+                    pass
 
             def _html(self, status: int, html: str, headers: dict[str, str] | None = None) -> None:
                 self._send(status, html.encode("utf-8"), "text/html; charset=utf-8", headers)
@@ -290,6 +305,9 @@ class MockWecomServer:
                         name_style = state.app_name_style
                         dialog_mode = state.dialog_mode
                         ta_enable_delay = state.textarea_enable_delay_ms
+                        secondary_confirm = state.secondary_confirm
+                        hint_class = state.hint_class
+                        hint_text = state.hint_text
                         if state.rotate_cookie_on_frame:
                             state.sessions.pop(sid, None)
                             new_sid = state._new_session()
@@ -299,6 +317,9 @@ class MockWecomServer:
                         .replace("__APP_NAME_STYLE__", name_style)
                         .replace("__DIALOG_MODE__", dialog_mode)
                         .replace("__TA_ENABLE_DELAY__", f"{float(ta_enable_delay):g}")
+                        .replace("__SECONDARY_CONFIRM__", "true" if secondary_confirm else "false")
+                        .replace("__HINT_CLASS__", hint_class)
+                        .replace("__HINT_TEXT__", json.dumps(hint_text, ensure_ascii=False))
                     )
                     return self._html(200, html, headers)
 
@@ -357,6 +378,10 @@ class MockWecomServer:
                 if path == "/wework_admin/api/app/trusted_ips":
                     if not self._valid_sid():
                         return self._json(401, {"ok": False, "message": "未登录"})
+                    with state.lock:
+                        delay_ms = state.save_delay_ms
+                    if delay_ms > 0:
+                        time.sleep(delay_ms / 1000.0)
                     app_id = str(body.get("id") or "")
                     text = str(body.get("text") or "")
                     with state.lock:
@@ -365,9 +390,16 @@ class MockWecomServer:
                         if behavior == "fail":
                             return self._json(200, {"ok": False, "message": state.save_error})
                         if behavior == "stuck":
+                            # 接口说成功但弹窗不关、且服务端并未落库
                             return self._json(200, {"ok": True, "close": False})
                         if behavior == "silent_drop":
                             return self._json(200, {"ok": True, "close": True})
+                        if behavior == "errcode_fail":
+                            # 接口明确返回 errcode（页面不显示错误提示）
+                            return self._json(
+                                200,
+                                {"errcode": 60020, "errmsg": "not allow to access from your ip"},
+                            )
                         try:
                             ips = parse_saved_ips(text)
                         except ValueError as exc:
@@ -380,7 +412,9 @@ class MockWecomServer:
                         if app_id not in state.app_ips:
                             return self._json(200, {"ok": False, "message": "应用不存在"})
                         state.app_ips[app_id] = ips
-                    return self._json(200, {"ok": True, "close": True})
+                        # ok_open：服务端保存成功，但响应让前端保持弹窗打开（模拟弹窗卡住）
+                        keep_open = behavior == "ok_open"
+                    return self._json(200, {"ok": True, "close": not keep_open})
 
                 return self._json(404, {"ok": False, "message": "not found"})
 
@@ -523,6 +557,9 @@ FRAME_PAGE_HTML = """<!doctype html>
     var nameStyle = "__APP_NAME_STYLE__";
     var dialogMode = "__DIALOG_MODE__";
     var taEnableDelayMs = parseFloat("__TA_ENABLE_DELAY__") || 0;
+    var secondaryConfirm = __SECONDARY_CONFIRM__;
+    var hintClass = "__HINT_CLASS__";
+    var hintText = __HINT_TEXT__;
     function esc(s) {
       return String(s == null ? '' : s)
         .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -595,6 +632,7 @@ FRAME_PAGE_HTML = """<!doctype html>
                 confirmHtml +
               '</div>' +
             '</div>' +
+            '<div id="ip_hint" class="' + hintClass + '" style="display:none;position:fixed;top:16px;left:16px;z-index:9999"></div>' +
           '</div>';
         var link = root.querySelector('._mod_card_operationLink');
         var dialog = root.querySelector('.ip_config_dialog');
@@ -602,6 +640,7 @@ FRAME_PAGE_HTML = """<!doctype html>
         var err = root.querySelector('.error_tip');
         var cancelBtn = root.querySelector('.js_ipConfig_cancelBtn, .plain_cancel');
         var confirmBtn = root.querySelector('.js_ipConfig_confirmBtn, .plain_confirm');
+        var hintEl = root.querySelector('#ip_hint');
         if (dialogMode === 'readonly_clear') {
           // 模拟受控组件拒绝写入：任何输入事件后都把值清空
           ta.addEventListener('input', function () { ta.value = ''; });
@@ -612,6 +651,8 @@ FRAME_PAGE_HTML = """<!doctype html>
             .then(function (d) {
               ta.value = (d.ips || []).join('\\n');
               err.style.display = 'none';
+              ta.disabled = false;
+              if (hintEl) hintEl.style.display = 'none';
               var closeFirst = dialogMode === 'close_first' && !window.__closeFirstDone;
               if (closeFirst) {
                 // 模拟弹窗打开后立刻关闭/重渲染（新应用未初始化可信 IP 时的异常状态）
@@ -636,21 +677,56 @@ FRAME_PAGE_HTML = """<!doctype html>
           dialog.style.display = 'none';
         });
         if (confirmBtn) confirmBtn.addEventListener('click', function () {
-          fetch('/wework_admin/api/app/trusted_ips', {
-            method: 'POST', credentials: 'include',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: appId, text: ta.value })
-          }).then(function (r) { return r.json(); }).then(function (d) {
-            if (d.ok && d.close !== false) {
-              dialog.style.display = 'none';
-            } else if (!d.ok) {
-              err.textContent = d.message || '保存失败';
+          // 点击确定后编辑框先变 disabled（保存/校验/二次确认期间），直到响应回来或报错
+          ta.disabled = true;
+          if (hintEl && hintText) {
+            hintEl.textContent = hintText;
+            hintEl.style.display = 'block';
+          }
+          function doSave() {
+            fetch('/wework_admin/api/app/trusted_ips', {
+              method: 'POST', credentials: 'include',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: appId, text: ta.value })
+            }).then(function (r) { return r.json(); }).then(function (d) {
+              if (d.ok && d.close !== false) {
+                dialog.style.display = 'none';
+              } else if (d.ok === false) {
+                err.textContent = d.message || '保存失败';
+                err.style.display = 'block';
+                ta.disabled = false;
+              } else if (typeof d.errcode !== 'undefined' && d.errcode !== 0) {
+                // 接口报 errcode 但页面不展示错误提示（模拟提示未出现）
+              }
+              // d.ok === undefined 且无 errcode，或 ok 且 close === false：保持弹窗打开 + disabled
+            }).catch(function () {
+              err.textContent = '网络错误';
               err.style.display = 'block';
-            }
-          }).catch(function () {
-            err.textContent = '网络错误';
-            err.style.display = 'block';
-          });
+              ta.disabled = false;
+            });
+          }
+          if (secondaryConfirm) {
+            // 模拟点击确定后出现二次确认/安全验证弹窗（配置弹窗之外的可见 dialog）
+            var sec = document.createElement('div');
+            sec.className = 'weui_desktop_dialog';
+            sec.innerHTML =
+              '<div class="dialog_text">为保障账号安全，请确认是否继续修改可信 IP</div>' +
+              '<div class="dialog_ft">' +
+                '<a href="javascript:;" class="weui_btn weui_btn_primary">确定</a>' +
+                '<a href="javascript:;" class="weui_btn weui_btn_default">取消</a>' +
+              '</div>';
+            document.body.appendChild(sec);
+            sec.querySelector('.weui_btn_primary').addEventListener('click', function () {
+              sec.remove();
+              doSave();
+            });
+            sec.querySelector('.weui_btn_default').addEventListener('click', function () {
+              sec.remove();
+              ta.disabled = false;
+            });
+            return;
+          }
+          doSave();
         });
       });
   })();

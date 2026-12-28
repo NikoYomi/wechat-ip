@@ -467,7 +467,7 @@ async def run_main_flow(browser, origin: str) -> None:
         "关于与版本",
     ]
     assert await tabs.nth(0).get_attribute("aria-selected") == "true"
-    await page.get_by_text("v0.1.8 · 会话仅保存在本机").wait_for()
+    await page.get_by_text("v0.1.9 · 会话仅保存在本机").wait_for()
 
     # 账号与安全：默认只显示当前用户名 / 修改密码 / 退出当前登录；改密码表单默认收起
     await page.get_by_text("当前用户名").wait_for()
@@ -1013,7 +1013,7 @@ async def run_update_scene(browser, origin: str) -> None:
 
     await login_ui(page, origin)
     await page.get_by_text("发现新版本 v9.9.9").first.wait_for(timeout=10000)
-    await page.get_by_text("v0.1.8").first.wait_for()
+    await page.get_by_text("v0.1.9").first.wait_for()
     await settle(page, 500)
     await shot(page, "17-update-banner.png")
 
@@ -1021,7 +1021,7 @@ async def run_update_scene(browser, origin: str) -> None:
     await page.locator("aside").get_by_role("button", name="设置").click()
     await page.get_by_role("heading", name="设置").wait_for()
     await page.get_by_role("tab", name="关于与版本").click()
-    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.8）").wait_for()
+    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.9）").wait_for()
     release_link = page.get_by_role("link", name="查看 Release", exact=True)
     assert (
         await release_link.get_attribute("href")
@@ -1029,7 +1029,7 @@ async def run_update_scene(browser, origin: str) -> None:
     )
     await page.get_by_role("button", name="检查更新").click()
     await page.wait_for_timeout(500)
-    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.8）").wait_for()
+    await page.get_by_text("发现新版本 v9.9.9（当前 v0.1.9）").wait_for()
     await settle(page, 200)
     await shot(page, "18-settings-about-update.png")
 
@@ -1073,7 +1073,7 @@ async def run_update_ghcr_scene(browser, origin: str) -> None:
 
     await login_ui(page, origin)
     await page.get_by_text("发现新版本 v0.2.0").first.wait_for(timeout=10000)
-    await page.get_by_text("v0.1.8").first.wait_for()
+    await page.get_by_text("v0.1.9").first.wait_for()
     # 回退模式下没有 Release 说明与发布时间，前端仍要正常展示且不报错
     assert await page.get_by_text("Release 说明").count() == 0
     assert await page.get_by_text("发布于").count() == 0
@@ -1089,7 +1089,7 @@ async def run_update_ghcr_scene(browser, origin: str) -> None:
     await page.locator("aside").get_by_role("button", name="设置").click()
     await page.get_by_role("heading", name="设置").wait_for()
     await page.get_by_role("tab", name="关于与版本").click()
-    await page.get_by_text("发现新版本 v0.2.0（当前 v0.1.8）").wait_for()
+    await page.get_by_text("发现新版本 v0.2.0（当前 v0.1.9）").wait_for()
     about_link = page.get_by_role("link", name="查看 Release", exact=True)
     assert (
         await about_link.get_attribute("href")

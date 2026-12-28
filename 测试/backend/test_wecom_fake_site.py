@@ -43,6 +43,7 @@ class Env:
             # 测试默认用较短预算（正常 mock 页面瞬间渲染）；慢渲染测试单独覆盖 page_timeout
             page_timeout=setting_overrides.pop("page_timeout", 8.0),
             action_timeout=setting_overrides.pop("action_timeout", 1.5),
+            confirm_timeout=setting_overrides.pop("confirm_timeout", 1.5),
             **setting_overrides,
         )
         self.state = state
@@ -262,12 +263,14 @@ class TestUpdateApp:
             assert state.app_ips["1000002"] == ["198.51.100.1", "203.0.113.2"]
 
     async def test_fails_when_dialog_stays_open(self, tmp_path):
+        """接口回 ok 但弹窗不关且服务端未落库：仍按重新打开回读校验判失败（不会误报成功）。"""
         state = mock_wecom.MockWecomState(save_behavior="stuck")
         async with make_env(tmp_path, state) as env:
             await do_login(env)
             result = await env.automation.update_app("1000002", ["192.0.2.99"])
             assert result.ok is False
-            assert "弹窗未关闭" in result.message
+            assert "回读校验失败" in result.message
+            assert "192.0.2.99" in result.message
 
     async def test_fails_when_save_silently_dropped(self, tmp_path):
         state = mock_wecom.MockWecomState(save_behavior="silent_drop")
@@ -391,7 +394,9 @@ class TestUpdateAppRobustness:
             assert "写入可信 IP 失败" in msg
             assert "弹窗=打开" in msg
             assert "编辑框[textarea.js_ipConfig_textarea]=readonly" in msg
-            assert "弹窗文案=" in msg and "确定" in msg and "配置企业可信IP" in msg
+            assert "弹窗文字=" in msg and "配置企业可信IP" in msg
+            assert "弹窗文案=" in msg and "确定" in msg
+            assert "确定按钮=可见" in msg
             assert "URL=" in msg and "/wework_admin/frame#apps/modApiApp/1000002" in msg
             assert "标题=" in msg and "正文=" in msg
             assert "<textarea" not in msg and "<div" not in msg
@@ -410,9 +415,128 @@ class TestUpdateAppRobustness:
             assert "未找到「确定」按钮" in msg
             assert "弹窗=打开" in msg
             assert "编辑框[textarea.js_ipConfig_textarea]=可见可编辑" in msg
+            assert "确定按钮=未找到" in msg
+            assert "弹窗文字=" in msg and "配置企业可信IP" in msg
             assert "弹窗文案=" in msg and "取消" in msg
             assert "URL=" in msg
             assert state.app_ips["1000002"] == []
+
+    async def test_secondary_confirm_dialog_is_clicked_automatically(self, tmp_path):
+        """点击确定后出现二次确认弹窗（配置弹窗之外的 dialog）：自动点其中的「确定」并保存成功。"""
+        state = mock_wecom.MockWecomState(app_ips={"1000005": []}, secondary_confirm=True)
+        async with make_env(tmp_path, state) as env:
+            await do_login(env)
+            result = await env.automation.update_app("1000005", ["192.0.2.99"])
+            assert result.ok is True, result.message
+            assert state.app_ips["1000005"] == ["192.0.2.99"]
+            assert len(state.save_attempts) == 1
+
+    async def test_save_ok_but_dialog_stays_open_verified_by_readback(self, tmp_path):
+        """保存接口成功但弹窗不关（编辑框 disabled）：重新打开回读确认 IP 已生效即算成功。"""
+        state = mock_wecom.MockWecomState(app_ips={"1000005": []}, save_behavior="ok_open")
+        async with make_env(tmp_path, state, confirm_timeout=1.0, action_timeout=0.5) as env:
+            await do_login(env)
+            result = await env.automation.update_app("1000005", ["192.0.2.99"])
+            assert result.ok is True, result.message
+            assert result.changed is True
+            assert state.app_ips["1000005"] == ["192.0.2.99"]
+            assert state.dialog_open_count >= 2  # 保存前打开 + 回读重新打开
+
+    async def test_slow_save_beyond_action_timeout_succeeds(self, tmp_path):
+        """保存接口较慢（超过 action_timeout 但在 confirm_timeout 内）：等到响应后正常成功。"""
+        state = mock_wecom.MockWecomState(app_ips={"1000005": []}, save_delay_ms=1200)
+        async with make_env(tmp_path, state, confirm_timeout=4.0, action_timeout=0.5) as env:
+            await do_login(env)
+            started = time.monotonic()
+            result = await env.automation.update_app("1000005", ["192.0.2.99"])
+            elapsed = time.monotonic() - started
+            assert result.ok is True, result.message
+            assert state.app_ips["1000005"] == ["192.0.2.99"]
+            assert elapsed >= 1.0, f"应等待慢保存响应，实际 {elapsed:.2f}s"
+
+    async def test_save_errcode_failure_reports_network_diag(self, tmp_path):
+        """接口返回 errcode 但页面无错误提示：失败信息里能看到 errcode/errmsg 与 host+path（去 query）。"""
+        state = mock_wecom.MockWecomState(app_ips={"1000005": []}, save_behavior="errcode_fail")
+        async with make_env(tmp_path, state, action_timeout=0.5) as env:
+            await do_login(env)
+            result = await env.automation.update_app("1000005", ["192.0.2.99"])
+            msg = result.message
+            assert result.ok is False
+            assert "errcode=60020" in msg
+            assert "not allow to access from your ip" in msg
+            assert "POST 127.0.0.1:" in msg and "/wework_admin/api/app/trusted_ips" in msg
+            assert "网络=" in msg
+            assert "弹窗=打开" in msg
+            assert "编辑框[textarea.js_ipConfig_textarea]=disabled" in msg
+            assert "写入校验=一致" in msg
+            net_part = msg.split("网络=", 1)[1].split("；", 1)[0]
+            assert "?" not in net_part and "token" not in net_part.lower()
+            assert state.app_ips["1000005"] == []
+
+    async def test_toast_error_text_surfaces_with_diagnostics(self, tmp_path):
+        """页面出现 toast 提示（保存未完成）：把它作为错误原因写进结果，并附弹窗/编辑框/写入校验诊断。"""
+        state = mock_wecom.MockWecomState(
+            app_ips={"1000005": []},
+            save_behavior="stuck",
+            hint_text="操作过于频繁，请稍后再试",
+            hint_class="weui_toast",
+        )
+        async with make_env(tmp_path, state, confirm_timeout=2.0, action_timeout=0.5) as env:
+            await do_login(env)
+            result = await env.automation.update_app("1000005", ["192.0.2.99"])
+            msg = result.message
+            assert result.ok is False
+            assert "操作过于频繁，请稍后再试" in msg
+            assert "弹窗=打开" in msg
+            assert "编辑框[textarea.js_ipConfig_textarea]=disabled" in msg
+            assert "写入校验=一致" in msg
+            assert "页面提示=" in msg and "操作过于频繁" in msg
+            assert "网络=" in msg and "errcode=0" in msg
+
+    async def test_timeout_when_save_hangs_reports_diagnostics(self, tmp_path):
+        """保存请求一直没响应、编辑框持续 disabled：在 confirm_timeout 后结束并给出完整诊断。"""
+        state = mock_wecom.MockWecomState(
+            app_ips={"1000005": []},
+            save_delay_ms=3000,
+            hint_text="请完成安全验证",
+            hint_class="verify_tip",
+        )
+        async with make_env(tmp_path, state, confirm_timeout=0.8, action_timeout=0.5) as env:
+            await do_login(env)
+            started = time.monotonic()
+            result = await env.automation.update_app("1000005", ["192.0.2.99"])
+            elapsed = time.monotonic() - started
+            msg = result.message
+            assert result.ok is False
+            assert "保存后配置弹窗未关闭" in msg
+            assert "弹窗=打开" in msg
+            assert "编辑框[textarea.js_ipConfig_textarea]=disabled" in msg
+            assert "写入校验=一致" in msg and "期望" in msg and "实际" in msg
+            assert "确定按钮=" in msg
+            assert "弹窗文字=" in msg and "配置企业可信IP" in msg
+            assert "弹窗文案=" in msg and "确定" in msg
+            assert "页面提示=请完成安全验证" in msg
+            assert "网络=未捕获到 XHR" in msg
+            assert "URL=" in msg
+            assert elapsed < 2.5, f"应按 confirm_timeout 预算结束，实际 {elapsed:.2f}s"
+
+    async def test_network_diag_strips_query_and_never_includes_headers(self):
+        from wechatip.wecom import _format_network_diag
+
+        text = _format_network_diag(
+            [
+                {
+                    "method": "POST",
+                    "url": "https://work.weixin.qq.com/wework_admin/x?token=SECRET&sid=abc",
+                    "status": 200,
+                    "errcode": 0,
+                    "errmsg": "ok",
+                }
+            ]
+        )
+        assert text == "网络=POST work.weixin.qq.com/wework_admin/x→200,errcode=0,errmsg=ok"
+        assert "SECRET" not in text and "token=" not in text and "sid=" not in text
+        assert _format_network_diag([]) == "网络=未捕获到 XHR"
 
 
 class TestFetchAppName:
